@@ -87,7 +87,7 @@ class CoreConfigRegression(unittest.TestCase):
         self.assertNotIn("roundModels", migrated)
         self.assertEqual(
             [item["name"] for item in migrated["promptTemplates"] if item["builtIn"]],
-            ["经典改写"],
+            ["经典改写", "通用学术改写", "精炼清晰润色"],
         )
         self.assertEqual(
             [
@@ -139,7 +139,7 @@ class CoreConfigRegression(unittest.TestCase):
             {item["id"] for item in first["promptTemplates"] if item["builtIn"]},
             {item["id"] for item in BUILTIN_TEMPLATES},
         )
-        self.assertEqual(len(BUILTIN_TEMPLATES), 1)
+        self.assertEqual(len(BUILTIN_TEMPLATES), 3)
         self.assertEqual(BUILTIN_TEMPLATES[0]["id"], BUILTIN_TEMPLATE_ID)
         self.assertEqual(BUILTIN_TEMPLATES[0]["name"], "经典改写")
         self.assertEqual(
@@ -529,6 +529,14 @@ class CoreConfigRegression(unittest.TestCase):
         self.assertEqual(saved["chunkPreset"], "fine")
         self.assertEqual(saved["roundTemplateIds"], [BUILTIN_TEMPLATE_ID] * 3)
         self.assertEqual(saved["rewriteConcurrency"], 16)
+
+    def test_config_file_restricts_permissions_and_saves_prev_context_preference(self) -> None:
+        saved = set_preferences({"includePrevContext": True})
+        self.assertTrue(saved["includePrevContext"])
+        self.assertTrue(load_config()["preferences"]["includePrevContext"])
+        if os.name != "nt":
+            mode = get_config_path().stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600)
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,9 @@ import type {
   ModelProfile,
   PromptTemplate,
   RecentDocument,
+  RetryParagraphOptions,
   ReviewChoice,
+  RewritePlanEstimate,
   RunConfigurationInput,
   RunEvent,
   WarningSummary,
@@ -78,6 +80,7 @@ export const coreService = {
     protectedTerms: string[];
     chunkPreset?: ChunkPreset;
     roundTemplateIds?: string[];
+    includePrevContext?: boolean;
   }) =>
     requestJson<CoreSettings["preferences"]>("/api/settings/preferences", json("PUT", value)),
 
@@ -119,6 +122,12 @@ export const coreService = {
   saveScope: (id: string, selectedParagraphIds: string[]) =>
     requestJson<CoreDocument>(`/api/documents/${encodeURIComponent(id)}/scope`, json("PUT", { selectedParagraphIds })),
 
+  estimatePlan: (
+    id: string,
+    value: { chunkPreset: ChunkPreset; roundCount: number; selectedParagraphIds?: string[] },
+  ) =>
+    requestJson<RewritePlanEstimate>(`/api/documents/${encodeURIComponent(id)}/estimate`, json("POST", value)),
+
   deleteDocument: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/documents/${encodeURIComponent(id)}`, json("DELETE")),
 
@@ -137,10 +146,10 @@ export const coreService = {
   continueRun: (id: string, value: RunConfigurationInput) =>
     requestJson<CoreRun>(`/api/runs/${encodeURIComponent(id)}/continue`, json("POST", value)),
 
-  retryParagraph: (runId: string, paragraphId: string) =>
+  retryParagraph: (runId: string, paragraphId: string, options?: RetryParagraphOptions) =>
     requestJson<CoreRun>(
       `/api/runs/${encodeURIComponent(runId)}/paragraphs/${encodeURIComponent(paragraphId)}/retry`,
-      json("POST"),
+      json("POST", options),
     ),
 
   saveReview: (runId: string, paragraphId: string, decision: ReviewChoice, text = "") =>

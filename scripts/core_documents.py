@@ -33,7 +33,7 @@ W_P = f"{{{W_NS}}}p"
 W_BODY = f"{{{W_NS}}}body"
 XML_SPACE = f"{{{XML_NS}}}space"
 MAX_RECENT_DOCUMENTS = 20
-SCOPE_CLASSIFIER_VERSION = 13
+SCOPE_CLASSIFIER_VERSION = 14
 DEFAULT_CHUNK_PRESET = "standard"
 CHUNK_PRESETS: dict[str, dict[str, tuple[int, int, int, int]]] = {
     "fine": {
@@ -822,6 +822,37 @@ def import_document(stream: BinaryIO, filename: str) -> dict[str, Any]:
         raise
 
 
+def _is_plain_table_paragraph(paragraph: etree._Element) -> bool:
+    """Allow plain-text table cell paragraphs as opt-in editable scope without touching complex cell objects."""
+
+    safe, _exclusion, _reason = _paragraph_safety(paragraph)
+    if not safe:
+        return False
+    blocked = {
+        "AlternateContent",
+        "drawing",
+        "fldChar",
+        "fldSimple",
+        "footnoteReference",
+        "endnoteReference",
+        "instrText",
+        "object",
+        "oMath",
+        "oMathPara",
+        "pict",
+        "sdt",
+        "delText",
+        *REVISION_LOCAL_NAMES,
+    }
+    for descendant in paragraph.iterdescendants():
+        if _local_name(descendant) in blocked:
+            return False
+        ns = etree.QName(descendant).namespace or ""
+        if ns in {M_NS, V_NS, WP_NS}:
+            return False
+    return bool(_rewriteable_text_nodes(paragraph) and _paragraph_rewrite_text(paragraph).strip())
+
+
 def _import_docx(path: Path, filename: str, document_id: str) -> dict[str, Any]:
     _root, body_children = _parse_docx(path)
     with zipfile.ZipFile(path, "r") as archive:
@@ -835,26 +866,71 @@ def _import_docx(path: Path, filename: str, document_id: str) -> dict[str, Any]:
     paragraphs: list[dict[str, Any]] = []
     protection_units: list[dict[str, Any]] = []
     paragraph_order = 0
+    body_paragraph_index = 0
     in_references = False
     in_non_rewrite_section = False
     non_rewrite_section_is_terminal = False
     for body_child_index, child in enumerate(body_children):
         if child.tag != W_P:
-            reason = "table_content" if _local_name(child) == "tbl" else "non_text_object"
-            for nested in child.iter(W_P):
-                text = _paragraph_text(nested)
-                if not text.strip():
+            is_table = _local_name(child) == "tbl"
+            reason = "table_content" if is_table else "non_text_object"
+            for table_p_index, nested in enumerate(child.iter(W_P)):
+                display_text = _paragraph_text(nested)
+                if not display_text.strip():
                     continue
-                protection_units.append(
-                    {
-                        "unitIndex": len(protection_units),
-                        "paragraphId": "",
-                        "text": text,
-                        "safe": False,
-                        "protectionReason": reason,
-                        "bodyChildIndex": body_child_index,
-                    }
-                )
+                if is_table and _is_plain_table_paragraph(nested):
+                    rewrite_nodes = _rewriteable_text_nodes(nested)
+                    text = _paragraph_rewrite_text(nested)
+                    style_id = _style_id(nested)
+                    style = styles.get(style_id, {})
+                    style_name = str(style.get("name") or "")
+                    paragraph_id = f"tc-{body_child_index:05d}-{table_p_index:04d}"
+                    paragraphs.append(
+                        {
+                            "id": paragraph_id,
+                            "order": paragraph_order,
+                            "bodyChildIndex": body_child_index,
+                            "tableParagraphIndex": table_p_index,
+                            "containerKind": "table_cell",
+                            "text": text,
+                            "displayText": display_text,
+                            "styleId": style_id,
+                            "styleName": style_name,
+                            "outlineLevel": None,
+                            "safe": True,
+                            "exclusionReason": "",
+                            "protectionReason": "",
+                            "suggestedSelected": False,
+                            "suggestionReason": "table_content",
+                            "selected": False,
+                            "textNodeCount": len(rewrite_nodes),
+                        }
+                    )
+                    protection_units.append(
+                        {
+                            "unitIndex": len(protection_units),
+                            "paragraphId": paragraph_id,
+                            "text": display_text,
+                            "safe": True,
+                            "protectionReason": "table_content",
+                            "containerKind": "table_cell",
+                            "bodyChildIndex": body_child_index,
+                            "tableParagraphIndex": table_p_index,
+                        }
+                    )
+                    paragraph_order += 1
+                else:
+                    protection_units.append(
+                        {
+                            "unitIndex": len(protection_units),
+                            "paragraphId": "",
+                            "text": display_text,
+                            "safe": False,
+                            "protectionReason": reason,
+                            "containerKind": "table_cell" if is_table else "non_text_object",
+                            "bodyChildIndex": body_child_index,
+                        }
+                    )
             continue
         display_text = _paragraph_text(child)
         safe, exclusion_reason, protection_reason = _paragraph_safety(child)
@@ -952,12 +1028,15 @@ def _import_docx(path: Path, filename: str, document_id: str) -> dict[str, Any]:
             suggestion_reason = "structural_style"
         else:
             suggestion_reason = "body_text"
-        paragraph_id = f"p-{paragraph_order:05d}"
+        paragraph_id = f"p-{body_paragraph_index:05d}"
+        body_paragraph_index += 1
         paragraphs.append(
             {
                 "id": paragraph_id,
                 "order": paragraph_order,
                 "bodyChildIndex": body_child_index,
+                "tableParagraphIndex": None,
+                "containerKind": "body",
                 "text": text,
                 "displayText": display_text,
                 "styleId": style_id,
@@ -1018,8 +1097,8 @@ def _upgrade_docx_scope_classification(document: dict[str, Any]) -> dict[str, An
         str(document.get("name") or source.name),
         str(document.get("id") or ""),
     )
-    previous_by_index = {
-        int(item["bodyChildIndex"]): item
+    previous_by_key = {
+        (int(item["bodyChildIndex"]), item.get("tableParagraphIndex")): item
         for item in document.get("paragraphs", [])
         if isinstance(item.get("bodyChildIndex"), int)
     }
@@ -1030,7 +1109,9 @@ def _upgrade_docx_scope_classification(document: dict[str, Any]) -> dict[str, An
         # classifier upgrade may improve labels and safety metadata, but must
         # not silently add newly discovered paragraphs to an accepted scope.
         for paragraph in refreshed["paragraphs"]:
-            previous = previous_by_index.get(int(paragraph["bodyChildIndex"]))
+            previous = previous_by_key.get(
+                (int(paragraph["bodyChildIndex"]), paragraph.get("tableParagraphIndex"))
+            )
             selected = bool(
                 paragraph.get("safe")
                 and previous is not None
@@ -1109,8 +1190,8 @@ def _import_txt(path: Path, filename: str, document_id: str) -> dict[str, Any]:
         "sourceHash": _sha256(path),
         "sourceSize": path.stat().st_size,
         "paragraphs": paragraphs,
-        "scopeConfirmed": False,
-        "requiresRangeConfirmation": True,
+        "scopeConfirmed": True,
+        "requiresRangeConfirmation": False,
         "latestRunId": "",
         "createdAt": _now(),
         "updatedAt": _now(),
@@ -1225,7 +1306,13 @@ def build_protection_map(document: dict[str, Any]) -> dict[str, Any]:
         "protectedUnits": len(units) - editable_units,
         "availableUnits": available_units,
         "lockedUnits": locked_units,
-        "tableUnits": sum(1 for unit in units if unit["reason"] == "table_content"),
+        "tableUnits": sum(
+            1
+            for unit, raw in zip(units, raw_units)
+            if unit["reason"] == "table_content"
+            or raw.get("containerKind") == "table_cell"
+            or (paragraphs.get(unit["paragraphId"]) or {}).get("containerKind") == "table_cell"
+        ),
         "protectionReasons": [
             {
                 "reason": reason,
@@ -1524,6 +1611,50 @@ def build_chunk_manifest(
     return chunks
 
 
+def estimate_rewrite_plan(
+    document: dict[str, Any],
+    *,
+    preset: str = DEFAULT_CHUNK_PRESET,
+    round_count: int = 2,
+    selected_paragraph_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    normalized_preset = preset if preset in CHUNK_PRESETS else DEFAULT_CHUNK_PRESET
+    rounds = max(1, min(3, int(round_count)))
+    selected_set = (
+        {str(item) for item in selected_paragraph_ids if str(item)}
+        if selected_paragraph_ids is not None
+        else None
+    )
+    if selected_set is None:
+        target_doc = document
+        selected_paragraphs = [p for p in document.get("paragraphs", []) if p.get("selected")]
+    else:
+        selected_paragraphs = [
+            p for p in document.get("paragraphs", []) if str(p.get("id") or "") in selected_set and p.get("safe")
+        ]
+        target_doc = {
+            **document,
+            "paragraphs": [
+                {**p, "selected": str(p.get("id") or "") in selected_set and bool(p.get("safe"))}
+                for p in document.get("paragraphs", [])
+            ],
+        }
+    manifest = build_chunk_manifest(target_doc, preset=normalized_preset)
+    english_paragraphs = sum(
+        1 for p in selected_paragraphs if _detect_chunk_language(str(p.get("text") or "")) == "en"
+    )
+    total_chars = sum(len(str(p.get("text") or "")) for p in selected_paragraphs)
+    return {
+        "chunkPreset": normalized_preset,
+        "roundCount": rounds,
+        "selectedParagraphs": len(selected_paragraphs),
+        "totalChunks": len(manifest),
+        "totalRequests": len(manifest) * rounds,
+        "totalChars": total_chars,
+        "englishParagraphs": english_paragraphs,
+    }
+
+
 def set_latest_run(document_id: str, run_id: str) -> None:
     with _LOCK:
         document = load_document(document_id)
@@ -1622,10 +1753,10 @@ def _text_node_anchor_weight(node: etree._Element | None) -> int:
     return score
 
 
-def _aligned_text_boundaries(
+def _map_span_boundaries(
     text_nodes: list[etree._Element], original: str, replacement: str
 ) -> list[int]:
-    """Map existing w:t boundaries onto rewritten text without changing OOXML structure."""
+    """Map w:t boundaries across one free span using SequenceMatcher and anchor weights."""
 
     node_boundaries = [0]
     for node in text_nodes:
@@ -1666,6 +1797,77 @@ def _aligned_text_boundaries(
 
     mapped.append(len(replacement))
     return mapped
+
+
+def _aligned_text_boundaries(
+    text_nodes: list[etree._Element], original: str, replacement: str
+) -> list[int]:
+    """Map existing w:t boundaries onto rewritten text while pinning high-weight anchors."""
+
+    if len(text_nodes) <= 1:
+        return [0, len(replacement)]
+
+    # Phase 1: lock exact positions for high-weight formatting anchors (hyperlinks,
+    # superscript/subscript citations, heavily styled technical runs) when their
+    # exact content survives in order inside the rewritten paragraph.
+    pinned: list[tuple[int, int, int]] = []
+    search_cursor = 0
+    for index, node in enumerate(text_nodes):
+        raw_text = node.text or ""
+        if not raw_text.strip() or _text_node_anchor_weight(node) < 8:
+            continue
+        found = replacement.find(raw_text, search_cursor)
+        if found >= 0:
+            pinned.append((index, found, found + len(raw_text)))
+            search_cursor = found + len(raw_text)
+            continue
+        stripped = raw_text.strip()
+        if stripped != raw_text and len(stripped) >= 2:
+            lead = len(raw_text) - len(raw_text.lstrip())
+            trail = len(raw_text) - len(raw_text.rstrip())
+            found = replacement.find(stripped, search_cursor)
+            if found >= 0:
+                start_pos = max(search_cursor, found - lead) if replacement[max(0, found - lead) : found].isspace() else found
+                end_pos = found + len(stripped)
+                if trail and replacement[end_pos : end_pos + trail].isspace():
+                    end_pos += trail
+                pinned.append((index, start_pos, end_pos))
+                search_cursor = end_pos
+
+    if not pinned:
+        return _map_span_boundaries(text_nodes, original, replacement)
+
+    boundaries: list[int | None] = [None] * (len(text_nodes) + 1)
+    boundaries[0] = 0
+    boundaries[-1] = len(replacement)
+    for node_index, start_pos, end_pos in pinned:
+        boundaries[node_index] = start_pos
+        boundaries[node_index + 1] = end_pos
+
+    # Phase 2: map each unpinned span between pinned anchors with SequenceMatcher.
+    span_start_node = 0
+    while span_start_node < len(text_nodes):
+        if boundaries[span_start_node] is not None and boundaries[span_start_node + 1] is not None:
+            span_start_node += 1
+            continue
+        span_end_node = span_start_node + 1
+        while span_end_node < len(text_nodes) and boundaries[span_end_node] is None:
+            span_end_node += 1
+        sub_nodes = text_nodes[span_start_node:span_end_node]
+        sub_original = "".join(node.text or "" for node in sub_nodes)
+        rep_start = int(boundaries[span_start_node] or 0)
+        rep_end = int(boundaries[span_end_node] if boundaries[span_end_node] is not None else len(replacement))
+        sub_replacement = replacement[rep_start:rep_end]
+        sub_mapped = _map_span_boundaries(sub_nodes, sub_original, sub_replacement)
+        for offset in range(1, len(sub_nodes)):
+            boundaries[span_start_node + offset] = rep_start + sub_mapped[offset]
+        span_start_node = span_end_node
+
+    result: list[int] = [0]
+    for value in boundaries[1:]:
+        result.append(max(result[-1], min(len(replacement), int(value or 0))))
+    result[-1] = len(replacement)
+    return result
 
 
 def _distribute_text(text_nodes: list[etree._Element], original: str, replacement: str) -> None:
@@ -1859,10 +2061,44 @@ def _masked_document_xml(xml: bytes) -> bytes:
     return etree.tostring(root, method="c14n", with_comments=True)
 
 
+ParagraphTarget = tuple[int, int | None]
+
+
+def _resolve_paragraph_element(
+    body_children: list[etree._Element], body_index: int, table_paragraph_index: int | None = None
+) -> etree._Element:
+    if body_index < 0 or body_index >= len(body_children):
+        raise FormatFidelityError("无法定位原文中的目标段落。")
+    child = body_children[body_index]
+    if table_paragraph_index is None:
+        if child.tag != W_P:
+            raise FormatFidelityError("无法定位原文中的目标段落。")
+        return child
+    if _local_name(child) != "tbl":
+        raise FormatFidelityError("无法定位原文中的目标表格段落。")
+    nested_paragraphs = list(child.iter(W_P))
+    if table_paragraph_index < 0 or table_paragraph_index >= len(nested_paragraphs):
+        raise FormatFidelityError("无法定位原文中的目标表格单元格。")
+    return nested_paragraphs[table_paragraph_index]
+
+
+def _selected_paragraph_elements(
+    root: etree._Element, selected_targets: set[ParagraphTarget] | set[int]
+) -> set[etree._Element]:
+    body = root.find("w:body", namespaces=NS)
+    if body is None:
+        raise FormatFidelityError("正文 XML 缺少文档主体。")
+    children = list(body)
+    elements: set[etree._Element] = set()
+    for body_index, table_p_index in _normalize_selected_targets(selected_targets):
+        elements.add(_resolve_paragraph_element(children, body_index, table_p_index))
+    return elements
+
+
 def _licensed_xml_changes_only(
     before: etree._Element,
     after: etree._Element,
-    selected_body_indexes: set[int],
+    selected_elements: set[etree._Element],
     *,
     allow_text_changes: bool = False,
 ) -> bool:
@@ -1871,7 +2107,8 @@ def _licensed_xml_changes_only(
     if before.tail != after.tail:
         return False
 
-    text_change_allowed = allow_text_changes and before.tag == W_T
+    current_allows_text = allow_text_changes or (before in selected_elements)
+    text_change_allowed = current_allows_text and before.tag == W_T
     before_attributes = dict(before.attrib)
     after_attributes = dict(after.attrib)
     if text_change_allowed:
@@ -1894,41 +2131,47 @@ def _licensed_xml_changes_only(
     after_children = list(after)
     if len(before_children) != len(after_children):
         return False
-    for index, (before_child, after_child) in enumerate(zip(before_children, after_children)):
-        if before.tag == W_BODY:
-            child_allows_text = index in selected_body_indexes
-            child_selected_indexes: set[int] = set()
-        else:
-            child_allows_text = allow_text_changes
-            child_selected_indexes = selected_body_indexes
+    for before_child, after_child in zip(before_children, after_children):
         if not _licensed_xml_changes_only(
             before_child,
             after_child,
-            child_selected_indexes,
-            allow_text_changes=child_allows_text,
+            selected_elements,
+            allow_text_changes=current_allows_text,
         ):
             return False
     return True
 
 
 def _selected_word_text_node_indexes(
-    root: etree._Element, selected_body_indexes: set[int]
+    root: etree._Element, selected_targets: set[ParagraphTarget]
 ) -> set[int]:
-    body = root.find("w:body", namespaces=NS)
-    if body is None:
-        raise FormatFidelityError("正文 XML 缺少文档主体。")
-    children = list(body)
     selected_nodes: set[etree._Element] = set()
-    for body_index in selected_body_indexes:
-        if body_index < 0 or body_index >= len(children):
-            raise FormatFidelityError("格式审计无法定位所选正文。")
-        selected_nodes.update(_rewriteable_text_nodes(children[body_index]))
+    for paragraph in _selected_paragraph_elements(root, selected_targets):
+        selected_nodes.update(_rewriteable_text_nodes(paragraph))
     return {
         index for index, node in enumerate(root.iter(W_T)) if node in selected_nodes
     }
 
 
-def _audit_docx(source: Path, output: Path, selected_body_indexes: set[int]) -> dict[str, Any]:
+def _normalize_selected_targets(
+    selected_targets: set[ParagraphTarget] | set[int],
+) -> set[ParagraphTarget]:
+    normalized: set[ParagraphTarget] = set()
+    for item in selected_targets:
+        if isinstance(item, tuple):
+            normalized.add((int(item[0]), None if item[1] is None else int(item[1])))
+        else:
+            normalized.add((int(item), None))
+    return normalized
+
+
+def _audit_docx(
+    source: Path,
+    output: Path,
+    selected_targets: set[ParagraphTarget] | set[int],
+) -> dict[str, Any]:
+    targets = _normalize_selected_targets(selected_targets)
+    touched_body_indexes = {body_index for body_index, _table_p in targets}
     checks: list[dict[str, Any]] = []
     try:
         with zipfile.ZipFile(source, "r") as before, zipfile.ZipFile(output, "r") as after:
@@ -1988,18 +2231,17 @@ def _audit_docx(source: Path, output: Path, selected_body_indexes: set[int]) -> 
             parser = etree.XMLParser(resolve_entities=False, no_network=True, remove_blank_text=False)
             before_root = etree.fromstring(before_xml, parser=parser)
             after_root = etree.fromstring(after_xml, parser=parser)
-            selected_node_indexes = _selected_word_text_node_indexes(
-                before_root, selected_body_indexes
-            )
+            selected_node_indexes = _selected_word_text_node_indexes(before_root, targets)
             raw_changes_licensed = (
                 _mask_selected_text_tokens(before_xml, selected_node_indexes)
                 == _mask_selected_text_tokens(after_xml, selected_node_indexes)
             )
             checks.append({"name": "正文 XML 非许可字节不变", "passed": raw_changes_licensed})
+            selected_elements = _selected_paragraph_elements(before_root, targets)
             licensed_changes = _licensed_xml_changes_only(
                 before_root,
                 after_root,
-                selected_body_indexes,
+                selected_elements,
             )
             checks.append({"name": "仅改动所选正文文字", "passed": licensed_changes})
             before_body = list(before_root.find("w:body", namespaces=NS))
@@ -2007,7 +2249,26 @@ def _audit_docx(source: Path, output: Path, selected_body_indexes: set[int]) -> 
             unselected_same = len(before_body) == len(after_body)
             if unselected_same:
                 for index, (left, right) in enumerate(zip(before_body, after_body)):
-                    if index in selected_body_indexes:
+                    if index in touched_body_indexes:
+                        if _local_name(left) == "tbl":
+                            selected_cell_indexes = {
+                                table_p
+                                for body_idx, table_p in targets
+                                if body_idx == index and table_p is not None
+                            }
+                            left_ps = list(left.iter(W_P))
+                            right_ps = list(right.iter(W_P))
+                            if len(left_ps) != len(right_ps):
+                                unselected_same = False
+                                break
+                            for cell_idx, (lp, rp) in enumerate(zip(left_ps, right_ps)):
+                                if cell_idx in selected_cell_indexes:
+                                    continue
+                                if etree.tostring(lp) != etree.tostring(rp):
+                                    unselected_same = False
+                                    break
+                            if not unselected_same:
+                                break
                         continue
                     if etree.tostring(left) != etree.tostring(right):
                         unselected_same = False
@@ -2051,7 +2312,7 @@ def export_docx(
     all_text_nodes = list(root.iter(W_T))
     node_indexes = {node: index for index, node in enumerate(all_text_nodes)}
     text_replacements: dict[int, str] = {}
-    selected_indexes: set[int] = set()
+    selected_targets: set[ParagraphTarget] = set()
     for paragraph in document.get("paragraphs", []):
         paragraph_id = str(paragraph["id"])
         included = paragraph_id in paragraph_ids if paragraph_ids is not None else bool(paragraph.get("selected"))
@@ -2060,9 +2321,9 @@ def export_docx(
         if paragraph_id not in replacements:
             raise FormatFidelityError("运行结果不完整，无法导出 DOCX。")
         index = int(paragraph["bodyChildIndex"])
-        if index >= len(body_children) or body_children[index].tag != W_P:
-            raise FormatFidelityError("无法定位原文中的目标段落。")
-        target = body_children[index]
+        table_p_index = paragraph.get("tableParagraphIndex")
+        table_p_int = None if table_p_index is None else int(table_p_index)
+        target = _resolve_paragraph_element(body_children, index, table_p_int)
         nodes = _rewriteable_text_nodes(target)
         if _paragraph_rewrite_text(target) != paragraph.get("text") or len(nodes) != paragraph.get("textNodeCount"):
             raise FormatFidelityError("原文中的文本节点数量与导入记录不一致。")
@@ -2075,7 +2336,7 @@ def export_docx(
             if node not in node_indexes:
                 raise FormatFidelityError("正文目标文本节点无法定位。")
             text_replacements[node_indexes[node]] = value
-        selected_indexes.add(index)
+        selected_targets.add((index, table_p_int))
 
     exports_dir().mkdir(parents=True, exist_ok=True)
     output = exports_dir() / f"{document['id']}-{run_id}.docx"
@@ -2094,7 +2355,7 @@ def export_docx(
     except (OSError, zipfile.BadZipFile) as exc:
         output.unlink(missing_ok=True)
         raise FormatFidelityError("写入 Word 文件失败。") from exc
-    audit = _audit_docx(source, output, selected_indexes)
+    audit = _audit_docx(source, output, selected_targets)
     return output, audit
 
 

@@ -27,6 +27,7 @@ from core_documents import (
     DocumentError,
     FormatFidelityError,
     delete_document,
+    estimate_rewrite_plan,
     import_document,
     list_recent_documents,
     load_document,
@@ -212,6 +213,30 @@ def save_document_scope(document_id: str) -> Response:
     return jsonify(update_scope(document_id, selected))
 
 
+@app.post("/api/documents/<document_id>/estimate")
+def estimate_document_plan(document_id: str) -> Response:
+    payload = request.get_json(silent=True) or {}
+    document = load_document(document_id)
+    selected = payload.get("selectedParagraphIds")
+    selected_ids = (
+        [str(item) for item in selected if str(item)]
+        if isinstance(selected, list)
+        else None
+    )
+    try:
+        round_count = int(payload.get("roundCount", 2))
+    except (TypeError, ValueError):
+        round_count = 2
+    return jsonify(
+        estimate_rewrite_plan(
+            document,
+            preset=str(payload.get("chunkPreset") or "standard"),
+            round_count=round_count,
+            selected_paragraph_ids=selected_ids,
+        )
+    )
+
+
 @app.delete("/api/documents/<document_id>")
 def remove_document(document_id: str) -> Response:
     document = load_document(document_id)
@@ -269,6 +294,11 @@ def create_run() -> tuple[Response, int]:
         concurrency=int(payload.get("concurrency", 1)),
         protected_terms=payload.get("protectedTerms") if isinstance(payload.get("protectedTerms"), list) else None,
         chunk_preset=str(payload.get("chunkPreset") or "") or None,
+        include_prev_context=(
+            bool(payload["includePrevContext"])
+            if "includePrevContext" in payload and payload["includePrevContext"] is not None
+            else None
+        ),
     )
     return jsonify(value), 201
 
@@ -319,6 +349,7 @@ def continue_run(run_id: str) -> Response:
     concurrency = payload.get("concurrency")
     protected_terms = payload.get("protectedTerms")
     round_template_ids = payload.get("roundTemplateIds")
+    target_paragraph_ids = payload.get("targetParagraphIds")
     return jsonify(
         RUN_MANAGER.continue_run(
             run_id,
@@ -331,13 +362,36 @@ def continue_run(run_id: str) -> Response:
             concurrency=int(concurrency) if concurrency is not None else None,
             protected_terms=protected_terms if isinstance(protected_terms, list) else None,
             chunk_preset=str(payload.get("chunkPreset") or "") or None,
+            include_prev_context=(
+                bool(payload["includePrevContext"])
+                if "includePrevContext" in payload and payload["includePrevContext"] is not None
+                else None
+            ),
+            target_paragraph_ids=(
+                [str(item) for item in target_paragraph_ids if str(item)]
+                if isinstance(target_paragraph_ids, list)
+                else None
+            ),
         )
     )
 
 
 @app.post("/api/runs/<run_id>/paragraphs/<paragraph_id>/retry")
 def retry_paragraph(run_id: str, paragraph_id: str) -> Response:
-    return jsonify(RUN_MANAGER.retry_paragraph(run_id, paragraph_id))
+    payload = request.get_json(silent=True) or {}
+    round_template_ids = payload.get("roundTemplateIds")
+    return jsonify(
+        RUN_MANAGER.retry_paragraph(
+            run_id,
+            paragraph_id,
+            model_profile_id=str(payload.get("modelProfileId") or "") or None,
+            round_template_ids=(
+                [str(item) for item in round_template_ids if str(item)]
+                if isinstance(round_template_ids, list)
+                else None
+            ),
+        )
+    )
 
 
 @app.put("/api/runs/<run_id>/review/<paragraph_id>")

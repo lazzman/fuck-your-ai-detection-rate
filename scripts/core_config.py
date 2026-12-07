@@ -56,6 +56,8 @@ def _id(prefix: str) -> str:
 
 
 BUILTIN_TEMPLATE_ID = "builtin-classical-rewrite"
+BUILTIN_ACADEMIC_TEMPLATE_ID = "builtin-academic-polish"
+BUILTIN_CONCISE_TEMPLATE_ID = "builtin-concise-rewrite"
 BUILTIN_CREATED_AT = "2026-01-01T00:00:00+00:00"
 DEPRECATED_BUILTIN_TEMPLATE_IDS = {
     "builtin-natural-rewrite",
@@ -140,7 +142,38 @@ BUILTIN_TEMPLATE = {
     "createdAt": BUILTIN_CREATED_AT,
     "updatedAt": BUILTIN_CREATED_AT,
 }
-BUILTIN_TEMPLATES = [BUILTIN_TEMPLATE]
+BUILTIN_ACADEMIC_TEMPLATE = {
+    "id": BUILTIN_ACADEMIC_TEMPLATE_ID,
+    "name": "通用学术改写",
+    "description": "不限学科，自然重组句式并完整保留事实、逻辑、术语与引用。",
+    "content": _builtin_prompt_content(
+        "academic-polish.md",
+        "请在保持事实、术语、数据与引用不变的前提下，进行自然、严谨的通用学术改写。",
+    ),
+    "builtIn": True,
+    "readOnly": True,
+    "createdAt": BUILTIN_CREATED_AT,
+    "updatedAt": BUILTIN_CREATED_AT,
+}
+BUILTIN_CONCISE_TEMPLATE = {
+    "id": BUILTIN_CONCISE_TEMPLATE_ID,
+    "name": "精炼清晰润色",
+    "description": "去除冗余套话与生硬表达，保持原意、字数均衡与客观语气。",
+    "content": _builtin_prompt_content(
+        "concise-rewrite.md",
+        "请在保持原意、数据与引用不变的前提下，删去冗余套话并进行精炼清晰的表达润色。",
+    ),
+    "builtIn": True,
+    "readOnly": True,
+    "createdAt": BUILTIN_CREATED_AT,
+    "updatedAt": BUILTIN_CREATED_AT,
+}
+BUILTIN_TEMPLATES = [
+    BUILTIN_TEMPLATE,
+    BUILTIN_ACADEMIC_TEMPLATE,
+    BUILTIN_CONCISE_TEMPLATE,
+]
+BUILTIN_TEMPLATE_IDS = {item["id"] for item in BUILTIN_TEMPLATES}
 def builtin_deepseek_profile() -> dict[str, Any]:
     return {
         "id": DEEPSEEK_PROFILE_ID,
@@ -174,6 +207,7 @@ def default_config() -> dict[str, Any]:
             "protectedTerms": [],
             "chunkPreset": "standard",
             "roundTemplateIds": [BUILTIN_TEMPLATE_ID, BUILTIN_TEMPLATE_ID],
+            "includePrevContext": False,
         },
         "migration": {"completedAt": "", "sourceSchema": None},
     }
@@ -187,11 +221,22 @@ def _read_json(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _restrict_file_permissions(path: Path) -> None:
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _restrict_file_permissions(temporary)
     os.replace(temporary, path)
+    _restrict_file_permissions(path)
 
 
 def _backup_legacy_config(path: Path) -> Path | None:
@@ -200,6 +245,7 @@ def _backup_legacy_config(path: Path) -> Path | None:
     backup = path.with_name(f"config.before-v{SCHEMA_VERSION}.json")
     if not backup.exists():
         shutil.copy2(path, backup)
+        _restrict_file_permissions(backup)
     return backup
 
 
@@ -248,6 +294,7 @@ def _normalize_preferences(raw: Any) -> dict[str, Any]:
         )[:200],
         "chunkPreset": normalize_chunk_preset(value.get("chunkPreset")),
         "roundTemplateIds": normalized_round_template_ids,
+        "includePrevContext": bool(value.get("includePrevContext", False)),
     }
 
 
@@ -574,7 +621,7 @@ def _ensure_builtins(config: dict[str, Any]) -> dict[str, Any]:
     seen_template_ids: set[str] = set()
     for item in raw_templates:
         template_id = str(item.get("id") or "")
-        if template_id == BUILTIN_TEMPLATE_ID:
+        if template_id in BUILTIN_TEMPLATE_IDS:
             continue
         if template_id in DEPRECATED_BUILTIN_TEMPLATE_IDS:
             is_user_owned = item.get("builtIn") is False and item.get("readOnly") is not True

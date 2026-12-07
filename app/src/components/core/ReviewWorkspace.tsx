@@ -9,9 +9,11 @@ import {
   RotateCcw,
   Rows3,
   Search,
+  SlidersHorizontal,
 } from "lucide-react";
 
 import { RewriteDiff, type DiffMode } from "@/components/core/RewriteDiff";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, FieldLabel } from "@/components/ui/field";
@@ -27,13 +29,21 @@ import {
 } from "@/components/ui/pagination";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import type { CoreRun, ReviewChoice, RunParagraph } from "@/types/core";
+import type {
+  CoreRun,
+  ModelProfile,
+  PromptTemplate,
+  RetryParagraphOptions,
+  ReviewChoice,
+  RunParagraph,
+} from "@/types/core";
 
 type ParagraphFilter = "all" | "warnings";
 
@@ -45,10 +55,12 @@ export interface ReviewWarningFocusRequest {
 interface Props {
   run: CoreRun;
   running: boolean;
-  onRetry: (paragraphId: string) => Promise<void>;
+  onRetry: (paragraphId: string, options?: RetryParagraphOptions) => Promise<void>;
   onSaveReview: (paragraphId: string, decision: ReviewChoice, text?: string) => Promise<void>;
   onPendingChange: (pending: boolean) => void;
   warningFocusRequest?: ReviewWarningFocusRequest | null;
+  modelProfiles?: ModelProfile[];
+  promptTemplates?: PromptTemplate[];
 }
 
 function compactText(value: string, limit = 88): string {
@@ -92,6 +104,8 @@ export function ReviewWorkspace({
   onSaveReview,
   onPendingChange,
   warningFocusRequest,
+  modelProfiles = [],
+  promptTemplates = [],
 }: Props) {
   const [activeParagraphId, setActiveParagraphId] = useState("");
   const [paragraphBrowserOpen, setParagraphBrowserOpen] = useState(false);
@@ -101,6 +115,13 @@ export function ReviewWorkspace({
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [savingIds, setSavingIds] = useState<Set<string>>(new Set());
   const [retryingId, setRetryingId] = useState("");
+  const [retryPopoverOpen, setRetryPopoverOpen] = useState(false);
+  const [retryModelId, setRetryModelId] = useState(
+    run.snapshot.credentialProfileId || run.snapshot.modelProfile.id,
+  );
+  const [retryTemplateId, setRetryTemplateId] = useState(
+    run.snapshot.rounds[0]?.templateId || "",
+  );
   const [diffMode, setDiffMode] = useState<DiffMode>("compare");
 
   useEffect(() => {
@@ -110,6 +131,8 @@ export function ReviewWorkspace({
     setDrafts({});
     setSavingIds(new Set());
     setDiffMode("compare");
+    setRetryModelId(run.snapshot.credentialProfileId || run.snapshot.modelProfile.id);
+    setRetryTemplateId(run.snapshot.rounds[0]?.templateId || "");
   }, [run.id]);
 
   useEffect(() => {
@@ -250,11 +273,12 @@ export function ReviewWorkspace({
     }
   };
 
-  const retry = async () => {
+  const retry = async (options?: RetryParagraphOptions) => {
     if (!activeParagraph) return;
     setRetryingId(activeParagraph.paragraphId);
+    setRetryPopoverOpen(false);
     try {
-      await onRetry(activeParagraph.paragraphId);
+      await onRetry(activeParagraph.paragraphId, options);
     } finally {
       setRetryingId("");
     }
@@ -359,6 +383,16 @@ export function ReviewWorkspace({
                   有提醒 {counts.warnings}
                 </ToggleGroupItem>
               </ToggleGroup>
+              {run.usage && run.usage.totalTokens > 0 ? (
+                <Badge
+                  variant="secondary"
+                  className="font-normal"
+                  data-testid="review-token-usage"
+                  title={`输入 ${run.usage.promptTokens.toLocaleString()} · 输出 ${run.usage.completionTokens.toLocaleString()}`}
+                >
+                  {run.usage.totalTokens.toLocaleString()} tokens
+                </Badge>
+              ) : null}
             </div>
             <div className="flex items-center gap-2">
               {activeText && editingId !== activeParagraph.paragraphId ? (
@@ -405,7 +439,7 @@ export function ReviewWorkspace({
                       {activeParagraph.warningCheckError ? (
                         <Item size="sm" variant="muted">
                           <ItemContent>
-                            <ItemDescription className="line-clamp-none">请核对数字、引用、URL 和保护词。</ItemDescription>
+                            <ItemDescription className="line-clamp-none">请核对数字、引用、URL、技术标识符、语言和保护词。</ItemDescription>
                           </ItemContent>
                         </Item>
                       ) : null}
@@ -501,6 +535,75 @@ export function ReviewWorkspace({
                       : <RefreshCw data-icon="inline-start" />}
                     重新改写
                   </Button>
+                  {modelProfiles.length > 0 || promptTemplates.length > 0 ? (
+                    <Popover open={retryPopoverOpen} onOpenChange={setRetryPopoverOpen}>
+                      <PopoverTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={running || retryingId === activeParagraph.paragraphId}
+                          aria-label="换配置重跑该段"
+                          data-testid="review-retry-custom-trigger"
+                        >
+                          <SlidersHorizontal data-icon="inline-start" />
+                          换配置重跑
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent align="start" className="w-72">
+                        <div className="flex flex-col gap-3">
+                          {modelProfiles.length > 0 ? (
+                            <Field>
+                              <FieldLabel htmlFor="retry-model-select">模型连接</FieldLabel>
+                              <Select value={retryModelId} onValueChange={setRetryModelId}>
+                                <SelectTrigger id="retry-model-select">
+                                  <SelectValue placeholder="选择模型" />
+                                </SelectTrigger>
+                                <SelectContent position="popper">
+                                  <SelectGroup>
+                                    {modelProfiles.map((profile) => (
+                                      <SelectItem key={profile.id} value={profile.id}>
+                                        {profile.name} · {profile.model}
+                                      </SelectItem>
+                                    ))}
+                                  </SelectGroup>
+                                </SelectContent>
+                              </Select>
+                            </Field>
+                          ) : null}
+                          {promptTemplates.length > 0 ? (
+                            <Field>
+                              <FieldLabel htmlFor="retry-template-select">提示词（单轮）</FieldLabel>
+                              <Select value={retryTemplateId} onValueChange={setRetryTemplateId}>
+                                <SelectTrigger id="retry-template-select">
+                                  <SelectValue placeholder="选择提示词" />
+                                </SelectTrigger>
+                                <SelectContent position="popper">
+                                  <SelectGroup>
+                                    {promptTemplates.map((template) => (
+                                      <SelectItem key={template.id} value={template.id}>
+                                        {template.name}
+                                      </SelectItem>
+                                    ))}
+                                  </SelectGroup>
+                                </SelectContent>
+                              </Select>
+                            </Field>
+                          ) : null}
+                          <Button
+                            size="sm"
+                            disabled={!retryModelId || !retryTemplateId}
+                            onClick={() => void retry({
+                              modelProfileId: retryModelId || undefined,
+                              roundTemplateIds: retryTemplateId ? [retryTemplateId] : undefined,
+                            })}
+                          >
+                            <RefreshCw data-icon="inline-start" />
+                            仅重跑本段
+                          </Button>
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+                  ) : null}
                   <Button
                     variant="ghost"
                     size="sm"

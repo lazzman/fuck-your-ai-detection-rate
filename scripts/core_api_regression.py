@@ -100,7 +100,14 @@ class CoreApiRegression(unittest.TestCase):
         )
         self.assertEqual(upload.status_code, 201)
         document = upload.get_json()
+        self.assertTrue(document["scopeConfirmed"])
         paragraph_id = document["paragraphs"][0]["id"]
+        estimate = self.client.post(
+            f"/api/documents/{document['id']}/estimate",
+            json={"chunkPreset": "standard", "roundCount": 2},
+        )
+        self.assertEqual(estimate.status_code, 200)
+        self.assertEqual(estimate.get_json()["totalRequests"], 2)
         scoped = self.client.put(
             f"/api/documents/{document['id']}/scope",
             json={"selectedParagraphIds": [paragraph_id]},

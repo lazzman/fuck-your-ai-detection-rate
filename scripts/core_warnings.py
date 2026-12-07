@@ -17,12 +17,27 @@ CITATION_RE = re.compile(
     r"(?:[\[［](?:\d+\s*(?:[-–—,，]\s*\d+\s*)*)[\]］]|（[^（）\n]{1,40}?(?:19|20)\d{2}[^（）\n]{0,10}）|\([^()\n]{1,40}?(?:19|20)\d{2}[^()\n]{0,10}\))"
 )
 URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\]\[（）()]+", re.IGNORECASE)
+# High-precision technical identifiers: API paths (/a/b), dotted files/symbols
+# (views.py, accounts.CustomUser), or underscore identifiers (CEPH_STORAGE, max_tokens).
+# Deliberately excludes plain model/brand names such as BERT or ResNet50 to avoid noise.
+TECH_IDENTIFIER_RE = re.compile(
+    r"(?<![0-9A-Za-z_./-])(?:"
+    r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/?"
+    r"|[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z][A-Za-z0-9_-]*)+"
+    r"|[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+"
+    r")(?![0-9A-Za-z_.-])"
+)
 CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 LATIN_RE = re.compile(r"[A-Za-z]")
 
 
 def _values(pattern: re.Pattern[str], text: str) -> Counter[str]:
     return Counter(match.group(0) for match in pattern.finditer(text))
+
+
+def _technical_identifiers(text: str) -> Counter[str]:
+    stripped_urls = URL_RE.sub(" ", text or "")
+    return _values(TECH_IDENTIFIER_RE, stripped_urls)
 
 
 def _difference(before: Counter[str], after: Counter[str]) -> tuple[list[str], list[str]]:
@@ -73,6 +88,26 @@ def generate_rewrite_warnings(original: str, rewritten: str, protected_terms: It
         value = _warning(category, label, _values(pattern, original), _values(pattern, rewritten))
         if value:
             warnings.append(value)
+    tech_warning = _warning(
+        "technical_identifier",
+        "技术标识符",
+        _technical_identifiers(original),
+        _technical_identifiers(rewritten),
+    )
+    if tech_warning:
+        warnings.append(tech_warning)
+    before_language = dominant_language(original)
+    after_language = dominant_language(rewritten)
+    if before_language and after_language and before_language != after_language:
+        warnings.append(
+            {
+                "category": "language",
+                "label": "语言",
+                "removed": [before_language],
+                "added": [after_language],
+                "message": f"主要语言发生变化（原文为{before_language}，改写后变为{after_language}）",
+            }
+        )
     terms = [str(term).strip() for term in protected_terms if str(term).strip()]
     if terms:
         before = Counter({term: original.count(term) for term in terms if original.count(term)})

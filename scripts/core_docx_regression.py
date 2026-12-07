@@ -172,9 +172,13 @@ class CoreDocxRegression(unittest.TestCase):
     def test_import_scope_and_in_place_export_preserve_ooxml(self) -> None:
         public = import_document(io.BytesIO(fixture_docx()), "论文.docx")
         self.assertEqual(public["kind"], "docx")
-        self.assertEqual(public["safeCount"], 7)
+        self.assertEqual(public["safeCount"], 8)
         self.assertEqual(public["excludedCount"], 2)
-        heading, body, page_break, section_body, field, formula, drawing, revision, content_control = public["paragraphs"]
+        heading, body, page_break, section_body, table_cell, field, formula, drawing, revision, content_control = public["paragraphs"]
+        self.assertEqual(table_cell["containerKind"], "table_cell")
+        self.assertTrue(table_cell["safe"])
+        self.assertFalse(table_cell["selected"])
+        self.assertEqual(table_cell["suggestionReason"], "table_content")
         self.assertEqual(heading["styleName"], "heading 1")
         self.assertEqual(heading["outlineLevel"], 0)
         self.assertTrue(heading["safe"])
@@ -194,8 +198,8 @@ class CoreDocxRegression(unittest.TestCase):
         self.assertTrue(protection_map["available"])
         self.assertEqual(protection_map["summary"]["totalUnits"], 10)
         self.assertEqual(protection_map["summary"]["editableUnits"], 6)
-        self.assertEqual(protection_map["summary"]["availableUnits"], 1)
-        self.assertEqual(protection_map["summary"]["lockedUnits"], 3)
+        self.assertEqual(protection_map["summary"]["availableUnits"], 2)
+        self.assertEqual(protection_map["summary"]["lockedUnits"], 2)
         self.assertEqual(protection_map["summary"]["tableUnits"], 1)
         self.assertTrue(any(item["reason"] == "table_content" for item in protection_map["summary"]["protectionReasons"]))
         serialized_map = json.dumps(protection_map, ensure_ascii=False)
@@ -938,6 +942,72 @@ class CoreDocxRegression(unittest.TestCase):
         self.assertFalse(audit["passed"], audit)
         licensed = next(item for item in audit["checks"] if item["name"] == "仅改动所选正文文字")
         self.assertFalse(licensed["passed"])
+
+    def test_opt_in_plain_table_cell_can_be_rewritten_while_other_cells_stay_byte_identical(self) -> None:
+        table_xml = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="{W_NS}">
+  <w:body>
+    <w:p><w:r><w:t>普通正文段落。</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>单元格一原文</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>单元格二保留不动</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>'''.encode()
+        public = import_document(io.BytesIO(fixture_docx(table_xml)), "表格测试.docx")
+        table_cells = [p for p in public["paragraphs"] if p.get("containerKind") == "table_cell"]
+        self.assertEqual(len(table_cells), 2)
+        self.assertTrue(all(p["safe"] and not p["selected"] for p in table_cells))
+
+        first_cell = table_cells[0]
+        scoped = update_scope(public["id"], [first_cell["id"]])
+        self.assertEqual(scoped["selectedCount"], 1)
+        document = load_document(public["id"])
+        output, audit = export_docx(document, {first_cell["id"]: "单元格一改写后文本"}, "table-run")
+        self.assertTrue(audit["passed"], audit)
+
+        with zipfile.ZipFile(output, "r") as archive:
+            root = etree.fromstring(archive.read("word/document.xml"))
+            texts = ["".join(p.itertext()) for p in root.findall(".//w:tbl//w:p", namespaces=NS)]
+            self.assertEqual(texts, ["单元格一改写后文本", "单元格二保留不动"])
+
+    def test_pinned_anchors_prevent_style_drift_after_heavy_rewrite(self) -> None:
+        public = import_document(io.BytesIO(fixture_docx()), "锚点测试.docx")
+        body = next(p for p in public["paragraphs"] if "Transformer" in p["text"])
+        update_scope(public["id"], [body["id"]])
+        document = load_document(public["id"])
+        heavy_rewrite = (
+            "本项研究系统性地运用了全新的架构方案并借助 Transformer 来开展核心建模工作，"
+            "实测指标达到10分，相关文献标注为[1]，更多开源资料请参见 https://example.com。"
+        )
+        output, audit = export_docx(document, {body["id"]: heavy_rewrite}, "anchor-pin-run")
+        self.assertTrue(audit["passed"], audit)
+
+        with zipfile.ZipFile(output, "r") as archive:
+            root = etree.fromstring(archive.read("word/document.xml"))
+            paragraph = list(root.find("w:body", namespaces=NS))[int(body["bodyChildIndex"])]
+            hyperlinks = ["".join(h.itertext()).strip() for h in paragraph.findall(".//w:hyperlink", namespaces=NS)]
+            self.assertEqual(hyperlinks[0], "Transformer")
+            self.assertIn("https://example.com", hyperlinks[1])
+            superscripts = [
+                "".join(r.itertext())
+                for r in paragraph.findall(".//w:r", namespaces=NS)
+                if r.find("./w:rPr/w:vertAlign", namespaces=NS) is not None
+            ]
+            self.assertEqual(superscripts, ["[1]"])
+
+    def test_txt_import_auto_confirms_scope_and_estimates_plan(self) -> None:
+        from core_documents import estimate_rewrite_plan
+
+        public = import_document(io.BytesIO(("第一段内容。\n\n" + "第二段很长的内容。" * 40).encode()), "note.txt")
+        self.assertTrue(public["scopeConfirmed"])
+        self.assertFalse(public["requiresRangeConfirmation"])
+        estimate = estimate_rewrite_plan(public, preset="standard", round_count=2)
+        self.assertEqual(estimate["selectedParagraphs"], 2)
+        self.assertGreaterEqual(estimate["totalChunks"], 3)
+        self.assertEqual(estimate["totalRequests"], estimate["totalChunks"] * 2)
 
 
 if __name__ == "__main__":

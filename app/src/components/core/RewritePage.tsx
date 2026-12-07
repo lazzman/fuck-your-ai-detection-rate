@@ -68,6 +68,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { ApiError, coreService } from "@/lib/coreService";
@@ -77,7 +78,9 @@ import type {
   CoreDocument,
   CoreRun,
   CoreSettings,
+  RetryParagraphOptions,
   ReviewChoice,
+  RewritePlanEstimate,
   WarningSummary,
 } from "@/types/core";
 
@@ -187,7 +190,10 @@ export function RewritePage({
   const [roundTemplateIds, setRoundTemplateIds] = useState<string[]>(() => initialRoundTemplateIds(settings));
   const [concurrency, setConcurrency] = useState(settings.preferences.rewriteConcurrency || 1);
   const [chunkPreset, setChunkPreset] = useState<ChunkPreset>(settings.preferences.chunkPreset || "standard");
+  const [includePrevContext, setIncludePrevContext] = useState(Boolean(settings.preferences.includePrevContext));
   const [protectedTerms, setProtectedTerms] = useState(settings.preferences.protectedTerms.join("，"));
+  const [continueScope, setContinueScope] = useState<"all" | "warnings">("all");
+  const [planEstimate, setPlanEstimate] = useState<RewritePlanEstimate | null>(null);
   const [busy, setBusy] = useState<"upload" | "scope" | "start" | "cancel" | "resume" | "continue" | "export" | "">("");
   const [scopeOpen, setScopeOpen] = useState(false);
   const [taskSheetOpen, setTaskSheetOpen] = useState(false);
@@ -207,7 +213,9 @@ export function RewritePage({
     setModelProfileId(run.snapshot.credentialProfileId || run.snapshot.modelProfile.id);
     setRoundTemplateIds(run.snapshot.rounds.map((round) => round.templateId));
     setChunkPreset(run.snapshot.chunking.preset);
+    setIncludePrevContext(Boolean(run.snapshot.includePrevContext));
     setProtectedTerms(run.snapshot.protectedTerms.join("，"));
+    setContinueScope("all");
   }, [run?.id]);
 
   useEffect(() => {
@@ -282,6 +290,60 @@ export function RewritePage({
   const runActive = Boolean(run && ACTIVE_STATUSES.has(run.status));
   const exportReady = Boolean(run && !ACTIVE_STATUSES.has(run.status) && !reviewPending);
 
+  const warningParagraphIds = useMemo(
+    () => (run?.paragraphs || [])
+      .filter((paragraph) => (
+        paragraph.decision.decision !== "original"
+        && Boolean(paragraph.warnings.length || paragraph.warningCheckError)
+      ))
+      .map((paragraph) => paragraph.paragraphId),
+    [run?.paragraphs],
+  );
+
+  useEffect(() => {
+    if (continueScope === "warnings" && warningParagraphIds.length === 0) {
+      setContinueScope("all");
+    }
+  }, [continueScope, warningParagraphIds.length]);
+
+  useEffect(() => {
+    if (!document || !taskSheetOpen) return;
+    if (run && run.status !== "completed") return;
+    let cancelled = false;
+    const targetIds = run?.status === "completed" && continueScope === "warnings" && warningParagraphIds.length > 0
+      ? warningParagraphIds
+      : [...selectedIds];
+    if (!targetIds.length) {
+      setPlanEstimate(null);
+      return;
+    }
+    void coreService
+      .estimatePlan(document.id, {
+        chunkPreset,
+        roundCount: Math.max(1, roundTemplateIds.length),
+        selectedParagraphIds: targetIds,
+      })
+      .then((estimate) => {
+        if (!cancelled) setPlanEstimate(estimate);
+      })
+      .catch(() => {
+        if (!cancelled) setPlanEstimate(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    chunkPreset,
+    continueScope,
+    document?.id,
+    document?.updatedAt,
+    roundTemplateIds.length,
+    run?.status,
+    selectedIds,
+    taskSheetOpen,
+    warningParagraphIds,
+  ]);
+
   const upload = async (file?: File) => {
     if (!file || busy) return;
     if (run && ACTIVE_STATUSES.has(run.status)) {
@@ -293,7 +355,12 @@ export function RewritePage({
       const value = await coreService.uploadDocument(file);
       onDocumentChange(value);
       onRunChange(null);
-      setScopeOpen(true);
+      if (value.kind === "txt" && value.scopeConfirmed) {
+        setScopeOpen(false);
+        setTaskSheetOpen(true);
+      } else {
+        setScopeOpen(true);
+      }
       notify({ kind: "success", title: "文档已读取" });
     } catch (reason) {
       notify({ kind: "error", title: "文档读取失败", text: messageOf(reason) });
@@ -363,6 +430,7 @@ export function RewritePage({
         protectedTerms: terms,
         chunkPreset,
         roundTemplateIds,
+        includePrevContext,
       });
       const value = await coreService.createRun({
         documentId: document.id,
@@ -371,6 +439,7 @@ export function RewritePage({
         concurrency,
         chunkPreset,
         protectedTerms: terms,
+        includePrevContext,
       });
       if (
         value.snapshot.concurrency !== concurrency
@@ -440,13 +509,19 @@ export function RewritePage({
         protectedTerms: terms,
         chunkPreset,
         roundTemplateIds,
+        includePrevContext,
       });
+      const targetIds = continueScope === "warnings" && warningParagraphIds.length > 0
+        ? warningParagraphIds
+        : undefined;
       const value = await coreService.continueRun(run.id, {
         modelProfileId,
         roundTemplateIds: preferences.roundTemplateIds,
         concurrency: preferences.rewriteConcurrency,
         chunkPreset: preferences.chunkPreset,
         protectedTerms: preferences.protectedTerms,
+        includePrevContext: Boolean(preferences.includePrevContext),
+        ...(targetIds ? { targetParagraphIds: targetIds } : {}),
       });
       const configurationApplied = value.snapshot.concurrency === preferences.rewriteConcurrency
         && value.snapshot.credentialProfileId === modelProfileId
@@ -462,8 +537,10 @@ export function RewritePage({
       await onSettingsRefresh();
       notify({
         kind: "success",
-        title: "继续改写已开始",
-        text: `${value.snapshot.modelProfile.name} · ${value.snapshot.rounds.length} 轮`,
+        title: targetIds ? "局部继续改写已开始" : "继续改写已开始",
+        text: targetIds
+          ? `仅改写 ${targetIds.length} 段有提醒内容 · ${value.snapshot.rounds.length} 轮`
+          : `${value.snapshot.modelProfile.name} · ${value.snapshot.rounds.length} 轮`,
       });
     } catch (reason) {
       notify({ kind: "error", title: "无法继续改写", text: messageOf(reason) });
@@ -472,10 +549,10 @@ export function RewritePage({
     }
   };
 
-  const retryParagraph = async (paragraphId: string) => {
+  const retryParagraph = async (paragraphId: string, options?: RetryParagraphOptions) => {
     if (!run) return;
     try {
-      onRunChange(await coreService.retryParagraph(run.id, paragraphId));
+      onRunChange(await coreService.retryParagraph(run.id, paragraphId, options));
     } catch (reason) {
       notify({ kind: "error", title: "无法重新改写", text: messageOf(reason) });
     }
@@ -666,6 +743,32 @@ export function RewritePage({
 
           <ConcurrencyField value={concurrency} onChange={setConcurrency} />
 
+          {run?.status === "completed" ? (
+            <Field>
+              <FieldLabel>继续改写范围</FieldLabel>
+              <ToggleGroup
+                type="single"
+                variant="outline"
+                value={continueScope}
+                onValueChange={(value) => value && setContinueScope(value as "all" | "warnings")}
+                className="w-full"
+                data-testid="rewrite-continue-scope"
+              >
+                <ToggleGroupItem value="all" className="flex-1">
+                  全部正文 ({run.paragraphs.length} 段)
+                </ToggleGroupItem>
+                <ToggleGroupItem
+                  value="warnings"
+                  className="flex-1"
+                  disabled={warningParagraphIds.length === 0}
+                  data-testid="rewrite-continue-warnings-only"
+                >
+                  仅有提醒 ({warningParagraphIds.length} 段)
+                </ToggleGroupItem>
+              </ToggleGroup>
+            </Field>
+          ) : null}
+
           <Field>
             <FieldLabel htmlFor="protected-terms">保护词</FieldLabel>
             <Input
@@ -675,6 +778,35 @@ export function RewritePage({
               placeholder="系统名称，算法缩写"
             />
           </Field>
+
+          <Field>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-col gap-0.5">
+                <FieldLabel htmlFor="include-prev-context">段内分块带前文参考</FieldLabel>
+                <FieldDescription>
+                  长段拆块时附带同段上一块末尾作为只读参考，减少衔接生硬。
+                </FieldDescription>
+              </div>
+              <Switch
+                id="include-prev-context"
+                checked={includePrevContext}
+                onCheckedChange={setIncludePrevContext}
+                data-testid="rewrite-prev-context-switch"
+              />
+            </div>
+          </Field>
+
+          {planEstimate ? (
+            <Item size="sm" variant="muted" data-testid="rewrite-plan-estimate">
+              <ItemContent>
+                <ItemTitle>本次请求预估</ItemTitle>
+                <ItemDescription className="line-clamp-none">
+                  {planEstimate.selectedParagraphs} 段 · 预计拆为 {planEstimate.totalChunks} 块 · 共发起{" "}
+                  {planEstimate.totalRequests} 次模型请求（约 {planEstimate.totalChars.toLocaleString()} 字）
+                </ItemDescription>
+              </ItemContent>
+            </Item>
+          ) : null}
         </FieldGroup>
       </TabsContent>
     </Tabs>
@@ -791,6 +923,9 @@ export function RewritePage({
                     <CardTitle className="text-base">{statusLabel(run.status)}</CardTitle>
                     <CardDescription>
                       {run.progress.completed} / {run.progress.total} 段
+                      {run.usage && run.usage.totalTokens > 0
+                        ? ` · 已用 ${run.usage.totalTokens.toLocaleString()} tokens`
+                        : ""}
                     </CardDescription>
                   </div>
                 </div>
@@ -809,6 +944,8 @@ export function RewritePage({
             onSaveReview={saveReview}
             onPendingChange={setReviewPending}
             warningFocusRequest={reviewWarningFocus}
+            modelProfiles={availableModelProfiles}
+            promptTemplates={settings.promptTemplates}
           />
         )}
       </div>

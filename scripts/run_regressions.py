@@ -38,7 +38,7 @@ def checks(*, skip_frontend_build: bool, include_browser_e2e: bool) -> list[Chec
         Check("Python 编译", (sys.executable, "-m", "compileall", "-q", "scripts")),
         Check("前端差异对照", (npm, "--prefix", "app", "run", "test:diff")),
         Check("正文范围统计", (npm, "--prefix", "app", "run", "test:scope")),
-        Check("前端文案检查", (npm, "--prefix", "app", "run", "check:text")),
+        Check("前端文案检查", (sys.executable, str(ROOT_DIR / "scripts" / "check_frontend_text.py"))),
     ]
     if not skip_frontend_build:
         values.append(Check("前端生产构建", (npm, "--prefix", "app", "run", "build")))

@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import email.utils
 import ipaddress
 import inspect
 import json
 import threading
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable
 from urllib.parse import urlparse
 from urllib.request import getproxies, proxy_bypass
@@ -29,12 +32,14 @@ class StreamRequestError(RuntimeError):
         received_text: bool = False,
         status_code: int | None = None,
         category: str = "request",
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.received_text = received_text
         self.status_code = status_code
         self.category = category
+        self.retry_after = retry_after
 
 
 @dataclass(frozen=True)
@@ -221,6 +226,59 @@ def _extract_content_part(value: Any) -> str:
     return "".join(pieces)
 
 
+def extract_usage(payload: Any) -> dict[str, int] | None:
+    """Extract normalized token usage from Chat Completions or Responses payloads."""
+
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("usage")
+    if not isinstance(raw, dict):
+        response = payload.get("response")
+        if isinstance(response, dict):
+            raw = response.get("usage")
+    if not isinstance(raw, dict):
+        return None
+    prompt_tokens = raw.get("prompt_tokens", raw.get("input_tokens"))
+    completion_tokens = raw.get("completion_tokens", raw.get("output_tokens"))
+    total_tokens = raw.get("total_tokens")
+    try:
+        prompt_val = max(0, int(prompt_tokens)) if prompt_tokens is not None else 0
+        completion_val = max(0, int(completion_tokens)) if completion_tokens is not None else 0
+        total_val = max(0, int(total_tokens)) if total_tokens is not None else (prompt_val + completion_val)
+    except (TypeError, ValueError):
+        return None
+    if prompt_val == 0 and completion_val == 0 and total_val == 0:
+        return None
+    return {
+        "promptTokens": prompt_val,
+        "completionTokens": completion_val,
+        "totalTokens": total_val or (prompt_val + completion_val),
+    }
+
+
+def parse_retry_after(header_value: str | None, *, maximum: float = 60.0) -> float | None:
+    if not header_value:
+        return None
+    raw = str(header_value).strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+        return max(0.0, min(maximum, seconds))
+    except ValueError:
+        pass
+    try:
+        parsed = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    delta = (parsed - datetime.now(timezone.utc)).total_seconds()
+    return max(0.0, min(maximum, delta))
+
+
 def extract_stream_delta(event: SSEEvent, protocol: str) -> str:
     if not event.data or event.data.strip() == "[DONE]":
         return ""
@@ -370,6 +428,26 @@ class StreamingLLMClient:
         self._proxy_cache: dict[str, str | None] = {}
         self._proxy_cache_lock = threading.Lock()
         self._proxy_resolve_locks: dict[str, threading.Lock] = {}
+        self._rate_limit_until: dict[str, float] = {}
+        self._rate_limit_lock = threading.Lock()
+
+    def _note_rate_limit(self, endpoint: str, wait_seconds: float) -> None:
+        if wait_seconds <= 0:
+            return
+        key = self._proxy_cache_key(endpoint)
+        deadline = time.monotonic() + min(60.0, wait_seconds)
+        with self._rate_limit_lock:
+            current = self._rate_limit_until.get(key, 0.0)
+            if deadline > current:
+                self._rate_limit_until[key] = deadline
+
+    async def _wait_for_rate_limit(self, endpoint: str) -> None:
+        key = self._proxy_cache_key(endpoint)
+        with self._rate_limit_lock:
+            deadline = self._rate_limit_until.get(key, 0.0)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            await asyncio.sleep(remaining)
 
     @staticmethod
     def _proxy_cache_key(endpoint: str) -> str:
@@ -420,19 +498,42 @@ class StreamingLLMClient:
         prompt: str,
         on_delta: DeltaCallback,
         on_attempt: EventCallback | None = None,
+        *,
+        on_usage: EventCallback | None = None,
     ) -> str:
         retries = max(0, int(profile.get("maxRetries", 2)))
+        protocol = normalize_protocol(profile.get("protocol"))
+        endpoint = build_endpoint(str(profile.get("baseUrl") or ""), protocol)
         last_error: StreamRequestError | None = None
         for attempt in range(retries + 1):
             if attempt:
-                await _invoke(on_attempt, {"attempt": attempt + 1, "retry": True})
-                await asyncio.sleep(min(2 ** (attempt - 1), 4))
+                default_wait = float(min(2 ** (attempt - 1), 4))
+                wait_seconds = (
+                    last_error.retry_after
+                    if last_error is not None and last_error.retry_after is not None
+                    else default_wait
+                )
+                await _invoke(
+                    on_attempt,
+                    {
+                        "attempt": attempt + 1,
+                        "retry": True,
+                        "waitSeconds": wait_seconds,
+                        "statusCode": last_error.status_code if last_error else None,
+                    },
+                )
+                if wait_seconds > 0:
+                    await asyncio.sleep(wait_seconds)
+            await self._wait_for_rate_limit(endpoint)
             try:
-                return await self._stream_once(profile, prompt, on_delta)
+                return await self._stream_once(profile, prompt, on_delta, on_usage=on_usage)
             except asyncio.CancelledError:
                 raise
             except StreamRequestError as exc:
                 last_error = exc
+                if exc.status_code == 429 or (exc.status_code == 503 and exc.retry_after is not None):
+                    cooldown = exc.retry_after if exc.retry_after is not None else float(min(2 ** attempt, 8))
+                    self._note_rate_limit(endpoint, cooldown)
                 if exc.received_text or not exc.retryable or attempt >= retries:
                     raise
             except (httpx.TimeoutException, httpx.TransportError) as exc:
@@ -441,13 +542,21 @@ class StreamingLLMClient:
                     raise last_error from exc
         raise last_error or StreamRequestError("请求失败。")
 
-    async def _stream_once(self, profile: dict[str, Any], prompt: str, on_delta: DeltaCallback) -> str:
+    async def _stream_once(
+        self,
+        profile: dict[str, Any],
+        prompt: str,
+        on_delta: DeltaCallback,
+        *,
+        on_usage: EventCallback | None = None,
+    ) -> str:
         protocol = normalize_protocol(profile.get("protocol"))
         endpoint = build_endpoint(str(profile.get("baseUrl") or ""), protocol)
         first_timeout = float(profile.get("firstEventTimeoutSeconds", 300))
         idle_timeout = float(profile.get("idleTimeoutSeconds", 180))
         received_text = False
         pieces: list[str] = []
+        usage_report: dict[str, int] | None = None
         try:
             async with await self._make_client(endpoint, profile) as client:
                 async with client.stream(
@@ -458,11 +567,17 @@ class StreamingLLMClient:
                 ) as response:
                     if response.status_code >= 400:
                         detail = (await response.aread()).decode("utf-8", errors="replace")[:500]
+                        retry_after = (
+                            parse_retry_after(response.headers.get("retry-after"))
+                            if response.status_code in {429, 503}
+                            else None
+                        )
                         raise StreamRequestError(
                             f"模型服务返回 {response.status_code}：{detail or '请求未成功'}",
                             retryable=response.status_code in TRANSIENT_STATUS_CODES,
                             status_code=response.status_code,
-                            category="http",
+                            category="rate_limit" if response.status_code == 429 else "http",
+                            retry_after=retry_after,
                         )
                     content_type = response.headers.get("content-type", "").lower()
                     iterator = response.aiter_bytes()
@@ -475,10 +590,13 @@ class StreamingLLMClient:
                         response_error = json_response_error(value, protocol)
                         if response_error:
                             raise StreamRequestError(response_error, category="provider")
+                        usage = extract_usage(value)
                         text = extract_json_text(value, protocol)
                         if not text.strip():
                             raise StreamRequestError("模型返回了空内容。", category="empty")
                         await _invoke(on_delta, text)
+                        if usage:
+                            await _invoke(on_usage, usage)
                         return text
 
                     decoder = SSEDecoder()
@@ -495,6 +613,13 @@ class StreamingLLMClient:
                         for event in events:
                             first_event = False
                             deadline = asyncio.get_running_loop().time() + idle_timeout
+                            if event.data and event.data.strip() != "[DONE]":
+                                try:
+                                    maybe_usage = extract_usage(json.loads(event.data))
+                                except json.JSONDecodeError:
+                                    maybe_usage = None
+                                if maybe_usage:
+                                    usage_report = maybe_usage
                             delta = extract_stream_delta(event, protocol)
                             if delta:
                                 received_text = True
@@ -512,6 +637,13 @@ class StreamingLLMClient:
                                 break
                     if not stream_done:
                         for event in decoder.feed(b"", final=True):
+                            if event.data and event.data.strip() != "[DONE]":
+                                try:
+                                    maybe_usage = extract_usage(json.loads(event.data))
+                                except json.JSONDecodeError:
+                                    maybe_usage = None
+                                if maybe_usage:
+                                    usage_report = maybe_usage
                             delta = extract_stream_delta(event, protocol)
                             if delta:
                                 received_text = True
@@ -555,6 +687,8 @@ class StreamingLLMClient:
         result = "".join(pieces)
         if not result.strip():
             raise StreamRequestError("模型返回了空内容。", category="empty")
+        if usage_report:
+            await _invoke(on_usage, usage_report)
         return result
 
     @staticmethod

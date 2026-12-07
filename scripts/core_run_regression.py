@@ -900,6 +900,98 @@ class CoreRunRegression(unittest.TestCase):
         self.assertEqual(statuses.count("cancelled"), 2)
         self.assertEqual(statuses.count("pending"), 6)
 
+    def test_partial_continue_and_custom_retry_and_prev_context_and_usage(self) -> None:
+        class InspectingUsageClient:
+            def __init__(self) -> None:
+                self.calls: list[dict] = []
+
+            async def stream_completion(
+                self, profile, prompt, on_delta, _on_attempt=None, *, on_usage=None
+            ):
+                self.calls.append({"model": profile["model"], "prompt": prompt})
+                source = prompt_source(prompt)
+                result = f"{source}[{profile['model']}]"
+                await on_delta(result)
+                if on_usage:
+                    await on_usage({"promptTokens": 50, "completionTokens": 20, "totalTokens": 70})
+                return result
+
+        second_profile = upsert_profile(
+            {
+                "name": "备用强模型",
+                "baseUrl": "http://127.0.0.1:9998/v1",
+                "apiKey": "second-key",
+                "model": "strong-model",
+                "protocol": "chat_completions",
+            }
+        )
+        alt_template = upsert_template(
+            {
+                "name": "自定义精修",
+                "description": "测试",
+                "content": "CUSTOM-REWRITE",
+            }
+        )
+        long_para = "这是第一句用于测试前文参考的内容。" * 16 + "这是第二句需要衔接前文的后续内容。" * 16
+        document = self.document(f"短段一。\n\n{long_para}")
+        client = InspectingUsageClient()
+        manager = RunManager(client)
+
+        first = self.wait(
+            manager,
+            manager.create_run(
+                document["id"],
+                self.profile["id"],
+                [BUILTIN_TEMPLATE_ID],
+                concurrency=2,
+                include_prev_context=True,
+            )["id"],
+        )
+        self.assertEqual(first["status"], "completed")
+        self.assertTrue(first["snapshot"]["includePrevContext"])
+        self.assertGreater(first["usage"]["totalTokens"], 0)
+        self.assertTrue(
+            any("以下为同段前文" in item["prompt"] for item in client.calls),
+            "second chunk of long paragraph should carry read-only preceding context",
+        )
+
+        # Single-paragraph retry with overridden model & template
+        p0_id = document["paragraphs"][0]["id"]
+        calls_before_retry = len(client.calls)
+        retried = self.wait(
+            manager,
+            manager.retry_paragraph(
+                first["id"],
+                p0_id,
+                model_profile_id=second_profile["id"],
+                round_template_ids=[alt_template["id"]],
+            )["id"],
+        )
+        self.assertEqual(retried["status"], "completed")
+        self.assertEqual(len(client.calls), calls_before_retry + 1)
+        self.assertEqual(client.calls[-1]["model"], "strong-model")
+        self.assertTrue(client.calls[-1]["prompt"].startswith("CUSTOM-REWRITE\n\n"))
+        self.assertIn("[strong-model]", retried["paragraphs"][0]["rewrittenText"])
+
+        # Partial continue_run targeting only p0_id: p1 should carry over without LLM call
+        calls_before_continue = len(client.calls)
+        continued = self.wait(
+            manager,
+            manager.continue_run(
+                retried["id"],
+                model_profile_id=second_profile["id"],
+                round_template_ids=[alt_template["id"]],
+                target_paragraph_ids=[p0_id],
+            )["id"],
+        )
+        self.assertEqual(continued["status"], "completed")
+        self.assertEqual(len(client.calls), calls_before_continue + 1)
+        self.assertEqual(continued["snapshot"]["partialTargetParagraphIds"], [p0_id])
+        self.assertEqual(
+            continued["paragraphs"][1]["rewrittenText"],
+            retried["paragraphs"][1]["rewrittenText"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

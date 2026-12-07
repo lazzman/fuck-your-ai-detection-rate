@@ -42,13 +42,29 @@ class CoreWarningsRegression(unittest.TestCase):
         text = "本文使用BERT模型，结果为1,024，引用见［1］。"
         self.assertEqual(generate_rewrite_warnings(text, text, ["BERT"]), [])
 
-    def test_language_change_does_not_add_a_mechanical_warning(self) -> None:
+    def test_technical_identifiers_are_reported_without_false_positives_on_urls(self) -> None:
+        warnings = generate_rewrite_warnings(
+            "在 views.py 中配置 CEPH_STORAGE 并调用 /accounts/api/token/refresh/ 接口，详见 https://example.com/docs/v1。",
+            "在 handler.py 中配置 S3_STORAGE 并调用 /accounts/api/token/ 接口，详见 https://example.com/docs/v1。",
+        )
+
+        by_category = {item["category"]: item for item in warnings}
+        self.assertEqual(set(by_category), {"technical_identifier"})
+        self.assertIn("views.py", by_category["technical_identifier"]["removed"])
+        self.assertIn("CEPH_STORAGE", by_category["technical_identifier"]["removed"])
+        self.assertIn("/accounts/api/token/refresh/", by_category["technical_identifier"]["removed"])
+        self.assertIn("handler.py", by_category["technical_identifier"]["added"])
+
+    def test_language_drift_reports_advisory_warning(self) -> None:
         original = " ".join(["This paragraph explains the access control system and its implementation details."] * 8)
         rewritten = "。".join(["本段介绍门禁系统及其实现细节"] * 12)
 
         warnings = generate_rewrite_warnings(original, rewritten)
 
-        self.assertNotIn("language", {item["category"] for item in warnings})
+        by_category = {item["category"]: item for item in warnings}
+        self.assertIn("language", by_category)
+        self.assertEqual(by_category["language"]["removed"], ["英文"])
+        self.assertEqual(by_category["language"]["added"], ["中文"])
 
     def test_mixed_technical_chinese_does_not_create_language_noise(self) -> None:
         original = ("本文使用 Java Web、Spring MVC 和 MySQL 完成二维码门禁系统开发。" * 10)

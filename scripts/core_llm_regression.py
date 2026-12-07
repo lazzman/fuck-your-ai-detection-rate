@@ -486,6 +486,43 @@ class CoreLLMRegression(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(responses["reasoning"], {"effort": "max"})
         self.assertNotIn("thinking", responses)
 
+    async def test_usage_extraction_and_429_retry_after_cooldown(self) -> None:
+        calls = 0
+        attempts: list[dict] = []
+        usages: list[dict] = []
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(429, headers={"Retry-After": "0.05"}, text="rate limited")
+            body = (
+                'data: {"choices":[{"delta":{"content":"已恢复"}}]}\n\n'
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":45,"total_tokens":165}}\n\n'
+                "data: [DONE]\n\n"
+            ).encode()
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=ChunkStream([body]))
+
+        started = time.monotonic()
+        result = await client_for(handler).stream_completion(
+            profile(maxRetries=2),
+            "改写",
+            lambda _delta: None,
+            attempts.append,
+            on_usage=usages.append,
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(result, "已恢复")
+        self.assertEqual(calls, 2)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["statusCode"], 429)
+        self.assertAlmostEqual(attempts[0]["waitSeconds"], 0.05, places=2)
+        self.assertGreaterEqual(elapsed, 0.04)
+        self.assertEqual(
+            usages,
+            [{"promptTokens": 120, "completionTokens": 45, "totalTokens": 165}],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

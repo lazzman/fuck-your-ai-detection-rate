@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -23,6 +24,7 @@ from core_documents import (
     DEFAULT_CHUNK_PRESET,
     DocumentError,
     build_chunk_manifest,
+    document_path,
     export_docx,
     export_txt,
     load_document,
@@ -43,13 +45,50 @@ ENGLISH_OUTPUT_REMINDER = (
 )
 
 
-def build_rewrite_prompt(template: Any, text: str, *, language: str = "default") -> str:
+def _format_prev_context(prev_context: str, *, language: str = "default") -> str:
+    cleaned = str(prev_context or "").strip()
+    if not cleaned:
+        return ""
+    if language == "en":
+        return (
+            "Read-only preceding context from the same paragraph (for terminology and continuity only; "
+            f"do NOT repeat or rewrite this context):\n{cleaned}\n\n"
+            "Rewrite ONLY the target segment below:"
+        )
+    return (
+        "以下为同段前文（仅供衔接与术语一致参考，请勿重复输出或改写前文）：\n"
+        f"{cleaned}\n\n"
+        "请仅改写并输出下面的目标正文："
+    )
+
+
+def build_rewrite_prompt(
+    template: Any,
+    text: str,
+    *,
+    language: str = "default",
+    prev_context: str = "",
+) -> str:
     prompt = str(template or "")
     parts = [prompt] if prompt else []
     if language == "en":
         parts.append(ENGLISH_OUTPUT_REMINDER)
+    context_block = _format_prev_context(prev_context, language=language)
+    if context_block:
+        parts.append(context_block)
     parts.append(text)
     return "\n\n".join(parts)
+
+
+def _tail_context(text: str, max_chars: int = 120) -> str:
+    cleaned = str(text or "").strip()
+    if not cleaned or len(cleaned) <= max_chars:
+        return cleaned
+    window = cleaned[-max_chars:]
+    boundary = re.search(r"[。！？；.!?]\s*", window)
+    if boundary and boundary.end() < len(window) - 12:
+        return window[boundary.end() :].strip()
+    return window.strip()
 
 
 class ExportConfirmationRequired(RunError):
@@ -121,23 +160,53 @@ class RunManager:
     def __init__(self, llm_client: StreamingLLMClient | None = None) -> None:
         self.llm = llm_client or StreamingLLMClient()
         self._lock = threading.RLock()
+        self._save_lock = threading.Lock()
         self._runs: dict[str, dict[str, Any]] = {}
         self._conditions: dict[str, threading.Condition] = {}
         self._runtimes: dict[str, tuple[asyncio.AbstractEventLoop, set[asyncio.Task[Any]]]] = {}
+        self._doc_cache: dict[str, tuple[int, dict[str, Any]]] = {}
 
     def _condition(self, run_id: str) -> threading.Condition:
         with self._lock:
             return self._conditions.setdefault(run_id, threading.Condition(self._lock))
 
-    def _save(self, run: dict[str, Any]) -> None:
+    def _load_document_cached(self, document_id: str) -> dict[str, Any]:
+        try:
+            mtime_ns = document_path(document_id).stat().st_mtime_ns
+        except (OSError, DocumentError):
+            return load_document(document_id)
+        cached = self._doc_cache.get(document_id)
+        if cached and cached[0] == mtime_ns:
+            return cached[1]
+        document = load_document(document_id)
+        try:
+            latest_mtime = document_path(document_id).stat().st_mtime_ns
+        except (OSError, DocumentError):
+            latest_mtime = mtime_ns
+        self._doc_cache[document_id] = (latest_mtime, document)
+        if len(self._doc_cache) > 32:
+            self._doc_cache.pop(next(iter(self._doc_cache)), None)
+        return document
+
+    def _prepare_persisted_snapshot(self, run: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         run["updatedAt"] = _now()
         persisted = deepcopy(run)
         persisted["events"] = [
             event for event in persisted.get("events", []) if event.get("type") != "chunk-stream"
         ][-100:]
-        _atomic_json(run_path(str(run["id"])), persisted)
+        return str(run["id"]), persisted
+
+    def _write_persisted_snapshot(self, run_id: str, persisted: dict[str, Any]) -> None:
+        with self._save_lock:
+            _atomic_json(run_path(run_id), persisted)
+
+    def _save(self, run: dict[str, Any]) -> None:
+        with self._lock:
+            run_id, persisted = self._prepare_persisted_snapshot(run)
+        self._write_persisted_snapshot(run_id, persisted)
 
     def _load(self, run_id: str) -> dict[str, Any]:
+        to_persist: tuple[str, dict[str, Any]] | None = None
         with self._lock:
             if run_id in self._runs:
                 return self._runs[run_id]
@@ -151,6 +220,10 @@ class RunManager:
             if not isinstance(value, dict):
                 raise RunError("改写任务记录无效。")
             snapshot_changed = _upgrade_snapshot_rounds(value.setdefault("snapshot", {}))
+            value.setdefault(
+                "usage",
+                {"promptTokens": 0, "completionTokens": 0, "totalTokens": 0, "requestsWithUsage": 0},
+            )
             if value.get("status") in {"running", "queued", "cancelling"}:
                 value["status"] = "paused"
                 value["message"] = "应用上次退出时任务尚未完成，可以继续改写。"
@@ -159,13 +232,16 @@ class RunManager:
                     if chunk.get("status") == "running":
                         chunk["status"] = "paused"
                         chunk["error"] = "上次运行已中断"
-                self._save(value)
+                to_persist = self._prepare_persisted_snapshot(value)
             elif snapshot_changed:
-                self._save(value)
+                to_persist = self._prepare_persisted_snapshot(value)
             self._runs[run_id] = value
-            return value
+        if to_persist is not None:
+            self._write_persisted_snapshot(*to_persist)
+        return value
 
     def _emit(self, run: dict[str, Any], event_type: str, data: dict[str, Any], *, persist: bool = False) -> None:
+        to_persist: tuple[str, dict[str, Any]] | None = None
         with self._lock:
             run["eventSequence"] = int(run.get("eventSequence", 0)) + 1
             event = {
@@ -179,8 +255,10 @@ class RunManager:
             del events[:-300]
             run["updatedAt"] = event["at"]
             if persist:
-                self._save(run)
+                to_persist = self._prepare_persisted_snapshot(run)
             self._condition(str(run["id"])).notify_all()
+        if to_persist is not None:
+            self._write_persisted_snapshot(*to_persist)
 
     def _register_run(
         self,
@@ -189,6 +267,7 @@ class RunManager:
         chunk_manifest: list[dict[str, Any]],
         *,
         message: str,
+        initial_chunks: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         run_id = f"run-{uuid.uuid4().hex}"
         snapshot_value = deepcopy(snapshot)
@@ -196,14 +275,10 @@ class RunManager:
         concurrency = max(1, min(16, int(snapshot_value.get("concurrency", 1))))
         snapshot_value["concurrency"] = concurrency
         created_at = _now()
-        run = {
-            "id": run_id,
-            "documentId": document_id,
-            "status": "queued",
-            "message": message,
-            "cancelRequested": False,
-            "snapshot": snapshot_value,
-            "chunks": [
+        chunks = (
+            deepcopy(initial_chunks)
+            if initial_chunks is not None
+            else [
                 {
                     **item,
                     "status": "pending",
@@ -216,7 +291,16 @@ class RunManager:
                     "error": "",
                 }
                 for item in chunk_manifest
-            ],
+            ]
+        )
+        run = {
+            "id": run_id,
+            "documentId": document_id,
+            "status": "queued",
+            "message": message,
+            "cancelRequested": False,
+            "snapshot": snapshot_value,
+            "chunks": chunks,
             "reviewDecisions": {},
             "paragraphWarnings": {},
             "warningCheckErrors": {},
@@ -225,6 +309,12 @@ class RunManager:
                 "activeRequests": 0,
                 "peakActiveRequests": 0,
                 "requestsStarted": 0,
+            },
+            "usage": {
+                "promptTokens": 0,
+                "completionTokens": 0,
+                "totalTokens": 0,
+                "requestsWithUsage": 0,
             },
             "eventSequence": 0,
             "events": [],
@@ -235,25 +325,15 @@ class RunManager:
         }
         with self._lock:
             self._runs[run_id] = run
-            self._save(run)
+            to_persist = self._prepare_persisted_snapshot(run)
+        self._write_persisted_snapshot(*to_persist)
         set_latest_run(document_id, run_id)
         self._start_worker(run_id)
         return self.public_run(run_id)
 
-    def _build_run_snapshot(
-        self,
-        document: dict[str, Any],
-        model_profile_id: str,
-        round_template_ids: list[str] | None,
-        *,
-        concurrency: int | None,
-        protected_terms: list[str] | None,
-        chunk_preset: str | None,
-    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        config = load_config()
-        profile = find_profile(model_profile_id, config)
-        if not profile:
-            raise RunError("所选模型连接不存在。")
+    def _resolve_rounds(
+        self, config: dict[str, Any], round_template_ids: list[str] | None
+    ) -> list[dict[str, Any]]:
         preferences = config.get("preferences", {})
         templates_by_id = {item.get("id"): item for item in config.get("promptTemplates", [])}
         requested_template_ids = (
@@ -277,6 +357,25 @@ class RunManager:
                     "content": template["content"],
                 }
             )
+        return rounds
+
+    def _build_run_snapshot(
+        self,
+        document: dict[str, Any],
+        model_profile_id: str,
+        round_template_ids: list[str] | None,
+        *,
+        concurrency: int | None,
+        protected_terms: list[str] | None,
+        chunk_preset: str | None,
+        include_prev_context: bool | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        config = load_config()
+        profile = find_profile(model_profile_id, config)
+        if not profile:
+            raise RunError("所选模型连接不存在。")
+        preferences = config.get("preferences", {})
+        rounds = self._resolve_rounds(config, round_template_ids)
         normalized_preset = str(chunk_preset or preferences.get("chunkPreset") or DEFAULT_CHUNK_PRESET)
         if normalized_preset not in CHUNK_PRESETS:
             normalized_preset = DEFAULT_CHUNK_PRESET
@@ -290,6 +389,11 @@ class RunManager:
             normalized_concurrency = max(1, min(16, int(requested_concurrency)))
         except (TypeError, ValueError):
             normalized_concurrency = 1
+        use_prev_context = (
+            bool(include_prev_context)
+            if include_prev_context is not None
+            else bool(preferences.get("includePrevContext", False))
+        )
         snapshot = {
             "document": {
                 "id": document["id"],
@@ -316,6 +420,7 @@ class RunManager:
                 },
             },
             "concurrency": normalized_concurrency,
+            "includePrevContext": use_prev_context,
             "protectedTerms": list(dict.fromkeys(str(item).strip() for item in terms if str(item).strip()))[:200],
             "iteration": 1,
             "parentRunId": "",
@@ -332,8 +437,9 @@ class RunManager:
         concurrency: int = 1,
         protected_terms: list[str] | None = None,
         chunk_preset: str | None = None,
+        include_prev_context: bool | None = None,
     ) -> dict[str, Any]:
-        document = load_document(document_id)
+        document = self._load_document_cached(document_id)
         if not document.get("scopeConfirmed"):
             raise RunError("请先确认需要改写的正文范围。")
         snapshot, chunk_manifest = self._build_run_snapshot(
@@ -343,6 +449,7 @@ class RunManager:
             concurrency=concurrency,
             protected_terms=protected_terms,
             chunk_preset=chunk_preset,
+            include_prev_context=include_prev_context,
         )
         return self._register_run(document_id, snapshot, chunk_manifest, message="任务已创建。")
 
@@ -363,14 +470,73 @@ class RunManager:
                 except RunError:
                     return
 
-    def _resolved_profile(self, run: dict[str, Any]) -> dict[str, Any]:
-        snapshot = deepcopy(run["snapshot"]["modelProfile"])
-        credential_id = str(run["snapshot"].get("credentialProfileId") or "")
+    def _resolved_profile(
+        self,
+        run: dict[str, Any],
+        override_profile: dict[str, Any] | None = None,
+        override_credential_id: str | None = None,
+    ) -> dict[str, Any]:
+        snapshot = deepcopy(override_profile or run["snapshot"]["modelProfile"])
+        credential_id = str(
+            override_credential_id
+            or run["snapshot"].get("credentialProfileId")
+            or ""
+        )
         current = find_profile(credential_id)
         if not current:
             raise RunError("模型连接已被删除，无法继续任务。")
         snapshot["apiKey"] = current.get("apiKey", "")
         return snapshot
+
+    def _supports_usage_callback(self) -> bool:
+        try:
+            signature = inspect.signature(self.llm.stream_completion)
+        except (TypeError, ValueError):
+            return False
+        params = signature.parameters
+        return "on_usage" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+    def _record_usage(self, run: dict[str, Any], usage: dict[str, Any]) -> None:
+        if not isinstance(usage, dict):
+            return
+        prompt_tokens = max(0, int(usage.get("promptTokens") or 0))
+        completion_tokens = max(0, int(usage.get("completionTokens") or 0))
+        total_tokens = max(0, int(usage.get("totalTokens") or (prompt_tokens + completion_tokens)))
+        if not (prompt_tokens or completion_tokens or total_tokens):
+            return
+        with self._lock:
+            bucket = run.setdefault(
+                "usage",
+                {"promptTokens": 0, "completionTokens": 0, "totalTokens": 0, "requestsWithUsage": 0},
+            )
+            bucket["promptTokens"] = int(bucket.get("promptTokens", 0)) + prompt_tokens
+            bucket["completionTokens"] = int(bucket.get("completionTokens", 0)) + completion_tokens
+            bucket["totalTokens"] = int(bucket.get("totalTokens", 0)) + total_tokens
+            bucket["requestsWithUsage"] = int(bucket.get("requestsWithUsage", 0)) + 1
+
+    def _prev_chunk_context(self, run: dict[str, Any], chunk: dict[str, Any]) -> str:
+        if not run.get("snapshot", {}).get("includePrevContext"):
+            return ""
+        part_index = int(chunk.get("partIndex", 0))
+        if part_index <= 0:
+            return ""
+        paragraph_id = chunk.get("paragraphId")
+        with self._lock:
+            previous = next(
+                (
+                    item
+                    for item in run.get("chunks", [])
+                    if item.get("paragraphId") == paragraph_id
+                    and int(item.get("partIndex", -1)) == part_index - 1
+                ),
+                None,
+            )
+            if not previous:
+                return ""
+            source = str(previous.get("originalText") or "")
+        return _tail_context(source, max_chars=120)
 
     async def _run_async(self, run_id: str) -> None:
         run = self._load(run_id)
@@ -477,7 +643,7 @@ class RunManager:
             rewritten = self._joined_chunk_value(chunks, "finalText", require_complete=True)
             protected_terms = list(run.get("snapshot", {}).get("protectedTerms", []))
             document_id = str(run.get("documentId") or "")
-        document = load_document(document_id)
+        document = self._load_document_cached(document_id)
         paragraph = next(
             (item for item in document.get("paragraphs", []) if item.get("id") == paragraph_id),
             None,
@@ -520,7 +686,18 @@ class RunManager:
                 "chunk-status",
                 {"chunkId": chunk["id"], "status": "running", "stepIndex": chunk["stepIndex"]},
             )
-        rounds = run["snapshot"]["rounds"]
+        rounds = chunk.get("overrideRounds") or run["snapshot"]["rounds"]
+        chunk_profile = (
+            self._resolved_profile(
+                run,
+                chunk.get("overrideModelProfile"),
+                chunk.get("overrideCredentialProfileId"),
+            )
+            if chunk.get("overrideModelProfile") or chunk.get("overrideCredentialProfileId")
+            else profile
+        )
+        prev_context = self._prev_chunk_context(run, chunk)
+        supports_usage = self._supports_usage_callback()
         current_input = chunk["stepOutputs"][-1] if chunk.get("stepOutputs") else chunk["originalText"]
         start_index = int(chunk.get("stepIndex", 0))
         try:
@@ -532,6 +709,7 @@ class RunManager:
                     round_snapshot["content"],
                     current_input,
                     language=str(chunk.get("language") or "default"),
+                    prev_context=prev_context,
                 )
                 streamed: list[str] = []
                 last_emit = 0.0
@@ -556,6 +734,9 @@ class RunManager:
                             )
                         last_emit = now
 
+                async def on_usage(usage: dict[str, Any]) -> None:
+                    self._record_usage(run, usage)
+
                 with self._lock:
                     execution = run.setdefault("execution", {})
                     execution["activeRequests"] = int(execution.get("activeRequests", 0)) + 1
@@ -565,7 +746,12 @@ class RunManager:
                     )
                     execution["requestsStarted"] = int(execution.get("requestsStarted", 0)) + 1
                 try:
-                    result = await self.llm.stream_completion(profile, prompt, on_delta)
+                    if supports_usage:
+                        result = await self.llm.stream_completion(
+                            chunk_profile, prompt, on_delta, on_usage=on_usage
+                        )
+                    else:
+                        result = await self.llm.stream_completion(chunk_profile, prompt, on_delta)
                 finally:
                     with self._lock:
                         execution = run.setdefault("execution", {})
@@ -596,23 +782,24 @@ class RunManager:
                     chunk["stepOutputs"] = outputs
                     chunk["stepIndex"] = step_index + 1
                     current_input = result
-                    self._save(run)
+                    round_snapshot_to_save = self._prepare_persisted_snapshot(run)
+                self._write_persisted_snapshot(*round_snapshot_to_save)
             with self._lock:
                 chunk["finalText"] = current_input
                 chunk["warnings"] = []
                 chunk["status"] = "completed"
                 chunk["error"] = ""
-                self._emit(
-                    run,
-                    "chunk-complete",
-                    {
-                        "chunkId": chunk["id"],
-                        "status": "completed",
-                        "warnings": [],
-                        "progress": self._progress(run),
-                    },
-                    persist=True,
-                )
+            self._emit(
+                run,
+                "chunk-complete",
+                {
+                    "chunkId": chunk["id"],
+                    "status": "completed",
+                    "warnings": [],
+                    "progress": self._progress(run),
+                },
+                persist=True,
+            )
             try:
                 self._refresh_paragraph_warnings(run, str(chunk["paragraphId"]))
             except Exception:
@@ -620,11 +807,14 @@ class RunManager:
                 # is deliberately best-effort and must never roll it back or pause it.
                 pass
         except asyncio.CancelledError:
+            cancel_snapshot: tuple[str, dict[str, Any]] | None = None
             with self._lock:
                 if chunk.get("status") == "running":
                     chunk["status"] = "cancelled"
                     chunk["error"] = "任务已停止"
-                    self._save(run)
+                    cancel_snapshot = self._prepare_persisted_snapshot(run)
+            if cancel_snapshot is not None:
+                self._write_persisted_snapshot(*cancel_snapshot)
             return
         except (StreamRequestError, RunError) as exc:
             with self._lock:
@@ -719,6 +909,8 @@ class RunManager:
         concurrency: int | None = None,
         protected_terms: list[str] | None = None,
         chunk_preset: str | None = None,
+        include_prev_context: bool | None = None,
+        target_paragraph_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         previous = self._load(run_id)
         if previous.get("status") != "completed":
@@ -735,6 +927,15 @@ class RunManager:
         document_ids = {str(item.get("id") or "") for item in document.get("paragraphs", [])}
         if any(paragraph_id not in document_ids for paragraph_id in selected_ids):
             raise RunError("任务中的正文位置已无法定位，请重新创建改写任务。")
+
+        target_set: set[str] | None = None
+        if target_paragraph_ids is not None:
+            normalized_targets = [str(item).strip() for item in target_paragraph_ids if str(item).strip()]
+            if not normalized_targets:
+                raise RunError("请至少选择一个需要继续改写的段落。")
+            target_set = set(normalized_targets)
+            if not target_set.issubset(selected_set):
+                raise RunError("所选段落不在本次正文范围内。")
 
         current_texts: dict[str, str] = {}
         for result in self._paragraph_results(previous, document):
@@ -769,7 +970,17 @@ class RunManager:
             for item in previous_snapshot.get("rounds", [])
             if isinstance(item, dict) and str(item.get("templateId") or "")
         ]
-        snapshot, chunk_manifest = self._build_run_snapshot(
+        resolved_preset = (
+            str(previous_snapshot.get("chunking", {}).get("preset") or DEFAULT_CHUNK_PRESET)
+            if chunk_preset is None
+            else chunk_preset
+        )
+        resolved_prev_context = (
+            bool(previous_snapshot.get("includePrevContext", False))
+            if include_prev_context is None
+            else bool(include_prev_context)
+        )
+        snapshot, full_manifest = self._build_run_snapshot(
             next_document,
             model_profile_id or inherited_profile_id,
             inherited_round_template_ids if round_template_ids is None else round_template_ids,
@@ -779,26 +990,107 @@ class RunManager:
                 if protected_terms is None
                 else protected_terms
             ),
-            chunk_preset=(
-                str(previous_snapshot.get("chunking", {}).get("preset") or DEFAULT_CHUNK_PRESET)
-                if chunk_preset is None
-                else chunk_preset
-            ),
+            chunk_preset=resolved_preset,
+            include_prev_context=resolved_prev_context,
         )
         snapshot["iteration"] = max(1, int(previous_snapshot.get("iteration") or 1)) + 1
         snapshot["parentRunId"] = str(previous.get("id") or "")
         snapshot["rootRunId"] = str(
             previous_snapshot.get("rootRunId") or previous.get("id") or ""
         )
+        if target_set is not None and target_set != selected_set:
+            snapshot["partialTargetParagraphIds"] = [pid for pid in selected_ids if pid in target_set]
+            final_manifest: list[dict[str, Any]] = []
+            initial_chunks: list[dict[str, Any]] = []
+            chunks_by_para: dict[str, list[dict[str, Any]]] = {}
+            for item in full_manifest:
+                chunks_by_para.setdefault(str(item["paragraphId"]), []).append(item)
+            for paragraph in document.get("paragraphs", []):
+                pid = str(paragraph.get("id") or "")
+                if pid not in selected_set:
+                    continue
+                if pid in target_set:
+                    for item in chunks_by_para.get(pid, []):
+                        final_manifest.append(item)
+                        initial_chunks.append(
+                            {
+                                **item,
+                                "status": "pending",
+                                "stepIndex": 0,
+                                "stepOutputs": [],
+                                "streamText": "",
+                                "revision": 0,
+                                "finalText": "",
+                                "warnings": [],
+                                "error": "",
+                            }
+                        )
+                else:
+                    carried = current_texts[pid]
+                    carried_chunk = {
+                        "id": f"{pid}:c-000",
+                        "paragraphId": pid,
+                        "paragraphOrder": paragraph["order"],
+                        "partIndex": 0,
+                        "partCount": 1,
+                        "originalText": carried,
+                        "joinerBefore": "",
+                        "boundaryBefore": "start",
+                        "language": "default",
+                        "chunkPreset": snapshot["chunking"]["preset"],
+                    }
+                    final_manifest.append(carried_chunk)
+                    initial_chunks.append(
+                        {
+                            **carried_chunk,
+                            "status": "completed",
+                            "stepIndex": len(snapshot["rounds"]),
+                            "stepOutputs": [carried],
+                            "streamText": "",
+                            "revision": 0,
+                            "finalText": carried,
+                            "warnings": [],
+                            "error": "",
+                        }
+                    )
+            return self._register_run(
+                str(document["id"]),
+                snapshot,
+                final_manifest,
+                message=f"局部继续改写已创建（仅改写 {len(target_set)} 段）。",
+                initial_chunks=initial_chunks,
+            )
         return self._register_run(
             str(document["id"]),
             snapshot,
-            chunk_manifest,
+            full_manifest,
             message="继续改写已创建。",
         )
 
-    def retry_paragraph(self, run_id: str, paragraph_id: str) -> dict[str, Any]:
+    def retry_paragraph(
+        self,
+        run_id: str,
+        paragraph_id: str,
+        *,
+        model_profile_id: str | None = None,
+        round_template_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
         run = self._load(run_id)
+        override_profile: dict[str, Any] | None = None
+        override_credential_id: str | None = None
+        override_rounds: list[dict[str, Any]] | None = None
+        if model_profile_id or round_template_ids is not None:
+            config = load_config()
+            if model_profile_id:
+                found = find_profile(model_profile_id, config)
+                if not found:
+                    raise RunError("所选模型连接不存在。")
+                override_profile = {
+                    key: value for key, value in found.items() if key not in {"apiKey", "knownModels"}
+                }
+                override_credential_id = str(found["id"])
+            if round_template_ids is not None:
+                override_rounds = self._resolve_rounds(config, round_template_ids)
         with self._lock:
             if run.get("status") in {"running", "queued", "cancelling"}:
                 raise RunError("请先停止当前任务，再重新改写该段。")
@@ -817,13 +1109,24 @@ class RunManager:
                         "error": "",
                     }
                 )
+                if override_profile is not None:
+                    chunk["overrideModelProfile"] = deepcopy(override_profile)
+                    chunk["overrideCredentialProfileId"] = override_credential_id
+                else:
+                    chunk.pop("overrideModelProfile", None)
+                    chunk.pop("overrideCredentialProfileId", None)
+                if override_rounds is not None:
+                    chunk["overrideRounds"] = deepcopy(override_rounds)
+                else:
+                    chunk.pop("overrideRounds", None)
             run.get("reviewDecisions", {}).pop(paragraph_id, None)
             run.get("paragraphWarnings", {}).pop(paragraph_id, None)
             run.get("warningCheckErrors", {}).pop(paragraph_id, None)
             run["status"] = "queued"
             run["cancelRequested"] = False
             run["message"] = "准备重新改写所选段落。"
-            self._save(run)
+            to_persist = self._prepare_persisted_snapshot(run)
+        self._write_persisted_snapshot(*to_persist)
         self._start_worker(run_id)
         return self.public_run(run_id)
 
@@ -915,7 +1218,7 @@ class RunManager:
 
     def public_run(self, run_id: str) -> dict[str, Any]:
         run = self._load(run_id)
-        document = load_document(str(run["documentId"]))
+        document = self._load_document_cached(str(run["documentId"]))
         with self._lock:
             snapshot = deepcopy(run["snapshot"])
             snapshot.pop("chunkManifest", None)
@@ -944,6 +1247,7 @@ class RunManager:
                         "error": item.get("error", ""),
                     }
                 )
+            usage = run.get("usage") or {}
             return {
                 "id": run["id"],
                 "documentId": run["documentId"],
@@ -959,6 +1263,12 @@ class RunManager:
                     "activeRequests": int(run.get("execution", {}).get("activeRequests", 0)),
                     "peakActiveRequests": int(run.get("execution", {}).get("peakActiveRequests", 0)),
                     "requestsStarted": int(run.get("execution", {}).get("requestsStarted", 0)),
+                },
+                "usage": {
+                    "promptTokens": int(usage.get("promptTokens", 0)),
+                    "completionTokens": int(usage.get("completionTokens", 0)),
+                    "totalTokens": int(usage.get("totalTokens", 0)),
+                    "requestsWithUsage": int(usage.get("requestsWithUsage", 0)),
                 },
                 "snapshot": snapshot,
                 "chunks": chunks,

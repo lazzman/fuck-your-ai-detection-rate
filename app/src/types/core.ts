@@ -47,6 +47,7 @@ export interface CoreSettings {
     protectedTerms: string[];
     chunkPreset: ChunkPreset;
     roundTemplateIds: string[];
+    includePrevContext?: boolean;
   };
 }
 
@@ -169,6 +170,30 @@ export interface RunConfigurationInput {
   concurrency: number;
   chunkPreset: ChunkPreset;
   protectedTerms: string[];
+  includePrevContext?: boolean;
+  targetParagraphIds?: string[];
+}
+
+export interface RetryParagraphOptions {
+  modelProfileId?: string;
+  roundTemplateIds?: string[];
+}
+
+export interface RewritePlanEstimate {
+  chunkPreset: ChunkPreset;
+  roundCount: number;
+  selectedParagraphs: number;
+  totalChunks: number;
+  totalRequests: number;
+  totalChars: number;
+  englishParagraphs: number;
+}
+
+export interface RunUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  requestsWithUsage: number;
 }
 
 export interface RunParagraph {
@@ -204,6 +229,7 @@ export interface CoreRun {
     peakActiveRequests: number;
     requestsStarted: number;
   };
+  usage?: RunUsage;
   snapshot: {
     document: { id: string; name: string; kind: "docx" | "txt"; selectedParagraphIds: string[] };
     modelProfile: ModelProfile;
@@ -218,6 +244,8 @@ export interface CoreRun {
       limits: Record<string, { keep: number; target: number; hard: number; minTail: number }>;
     };
     concurrency: number;
+    includePrevContext?: boolean;
+    partialTargetParagraphIds?: string[];
     protectedTerms: string[];
     iteration?: number;
     parentRunId?: string;
